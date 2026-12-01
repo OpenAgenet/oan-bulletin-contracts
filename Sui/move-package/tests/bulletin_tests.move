@@ -100,10 +100,23 @@ const ACTION_VC_ISSUER_SUSPEND: u8 = 42;
 const ACTION_VC_ISSUER_RECOVER: u8 = 43;
 const ACTION_VC_ISSUER_REVOKE: u8 = 44;
 const ACTION_ROOT_DID_ROTATE: u8 = 51;
+const ACTION_ROOT_REVOCATION_ADDRESS_SET: u8 = 61;
+const ACTION_ROOT_REVOCATION_ADDRESS_DISABLE: u8 = 62;
+const ACTION_ROOT_ISSUER_STATE_CREATE: u8 = 63;
+const ACTION_ISSUER_ROOT_PROXY: u8 = 71;
 const PROPOSAL_PENDING: u8 = 1;
 const PROPOSAL_PASSED: u8 = 2;
 const PROPOSAL_REJECTED: u8 = 4;
 const TEST_PACKAGE_ID: address = @0xB001;
+const ROOT_REVOCATION_PUBLISHER: address = @0x700;
+
+public struct RevocationConfigPayloadForTest has drop {
+    action_type: u8,
+    subject_type: u8,
+    target_did: vector<u8>,
+    issuer_authorization_version: u64,
+    expected_config_version: u64,
+}
 
 fun bootstrap() {
     let mut scenario = ts::begin(META1);
@@ -269,6 +282,100 @@ fun pass_meta_proposal_with_four_votes(scenario: &mut ts::Scenario, proposal_id:
     vote_with_signer(scenario, META3, proposal_id, true);
     vote_with_signer(scenario, META4, proposal_id, true);
     refresh_with_signer(scenario, META4, proposal_id);
+}
+
+fun approve_meta_revocation_proposal(scenario: &mut ts::Scenario, proposal_id: u64) {
+    vote_with_signer(scenario, META1, proposal_id, true);
+    vote_with_signer(scenario, META2, proposal_id, true);
+    vote_with_signer(scenario, META3, proposal_id, true);
+}
+
+fun revocation_params_hash(
+    action_type: u8,
+    subject_type: u8,
+    target_did: vector<u8>,
+    issuer_authorization_version: u64,
+    expected_config_version: u64,
+): vector<u8> {
+    hash::sha2_256(bcs::to_bytes(&RevocationConfigPayloadForTest {
+        action_type,
+        subject_type,
+        target_did,
+        issuer_authorization_version,
+        expected_config_version,
+    }))
+}
+
+fun setup_root_revocation_state(scenario: &mut ts::Scenario) {
+    create_proposal_with_signer(
+        scenario,
+        META1,
+        COMMITTEE_META_ADMIN,
+        ACTION_ROOT_REVOCATION_ADDRESS_SET,
+        ROOT_REVOCATION_PUBLISHER,
+        ROOT_AUTHORITY_DID,
+        SUBJECT_NONE,
+        vector[],
+        b"policy-root-revocation",
+        b"root-revocation-address",
+        revocation_params_hash(
+            ACTION_ROOT_REVOCATION_ADDRESS_SET,
+            SUBJECT_NONE,
+            ROOT_AUTHORITY_DID,
+            1,
+            0,
+        ),
+        0,
+        0,
+        0,
+    );
+    approve_meta_revocation_proposal(scenario, 1);
+    ts::next_tx(scenario, META3);
+    {
+        let mut bulletin_obj = ts::take_shared<bulletin::Bulletin>(scenario);
+        let clock_ref = ts::take_shared<Clock>(scenario);
+        bulletin::execute_revocation_global_update(&mut bulletin_obj, 1, 1, 0, &clock_ref);
+        ts::return_shared(clock_ref);
+        ts::return_shared(bulletin_obj);
+    };
+    create_proposal_with_signer(
+        scenario,
+        META1,
+        COMMITTEE_META_ADMIN,
+        ACTION_ROOT_ISSUER_STATE_CREATE,
+        @0x0,
+        ROOT_AUTHORITY_DID,
+        SUBJECT_NONE,
+        vector[],
+        b"policy-root-state",
+        b"root-issuer-state",
+        revocation_params_hash(
+            ACTION_ROOT_ISSUER_STATE_CREATE,
+            SUBJECT_NONE,
+            ROOT_AUTHORITY_DID,
+            1,
+            0,
+        ),
+        0,
+        0,
+        0,
+    );
+    approve_meta_revocation_proposal(scenario, 2);
+    ts::next_tx(scenario, META3);
+    {
+        let mut bulletin_obj = ts::take_shared<bulletin::Bulletin>(scenario);
+        let clock_ref = ts::take_shared<Clock>(scenario);
+        bulletin::execute_revocation_state_create(
+            &mut bulletin_obj,
+            2,
+            1,
+            0,
+            &clock_ref,
+            scenario.ctx(),
+        );
+        ts::return_shared(clock_ref);
+        ts::return_shared(bulletin_obj);
+    };
 }
 
 fun append_bytes(payload: &mut vector<u8>, part: vector<u8>) {
@@ -2927,4 +3034,249 @@ fun test_proposal_expires_after_window() {
         ts::return_shared(bulletin_obj);
     };
     scenario.end();
+}
+
+#[test]
+fun test_root_revocation_state_publishes_monotonic_event() {
+    bootstrap();
+    let mut scenario = ts::begin(META1);
+    setup_root_revocation_state(&mut scenario);
+
+    ts::next_tx(&mut scenario, ROOT_REVOCATION_PUBLISHER);
+    {
+        let bulletin_obj = ts::take_shared<bulletin::Bulletin>(&scenario);
+        let mut issuer_state = ts::take_shared<bulletin::IssuerRevocationState>(&scenario);
+        let clock_ref = ts::take_shared<Clock>(&scenario);
+        assert!(bulletin::revocation_extension_enabled(&bulletin_obj), 70);
+        assert!(bulletin::root_revocation_publish_address(&bulletin_obj) == ROOT_REVOCATION_PUBLISHER, 71);
+        assert!(bulletin::revocation_config_version(&bulletin_obj) == 1, 72);
+        assert!(bulletin::issuer_revocation_sequence(&issuer_state) == 0, 73);
+        assert!(bulletin::issuer_revocation_config_version(&issuer_state) == 1, 74);
+        assert!(bulletin::issuer_revocation_enabled(&issuer_state), 75);
+        bulletin::publish_credential_revoked(
+            &bulletin_obj,
+            &mut issuer_state,
+            vector[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31],
+            &clock_ref,
+            scenario.ctx(),
+        );
+        assert!(bulletin::issuer_revocation_sequence(&issuer_state) == 1, 76);
+        bulletin::publish_credential_revoked(
+            &bulletin_obj,
+            &mut issuer_state,
+            vector[31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
+                15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+            &clock_ref,
+            scenario.ctx(),
+        );
+        assert!(bulletin::issuer_revocation_sequence(&issuer_state) == 2, 77);
+        ts::return_shared(clock_ref);
+        ts::return_shared(issuer_state);
+        ts::return_shared(bulletin_obj);
+    };
+    scenario.end();
+}
+
+#[test, expected_failure(abort_code = 39, location = oan_bulletin::bulletin)]
+fun test_root_revocation_state_rejects_unregistered_sender() {
+    bootstrap();
+    let mut scenario = ts::begin(META1);
+    setup_root_revocation_state(&mut scenario);
+
+    ts::next_tx(&mut scenario, ADMIN1);
+    let bulletin_obj = ts::take_shared<bulletin::Bulletin>(&scenario);
+    let mut issuer_state = ts::take_shared<bulletin::IssuerRevocationState>(&scenario);
+    let clock_ref = ts::take_shared<Clock>(&scenario);
+    bulletin::publish_credential_revoked(
+        &bulletin_obj,
+        &mut issuer_state,
+        vector[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31],
+        &clock_ref,
+        scenario.ctx(),
+    );
+    abort 77
+}
+
+#[test, expected_failure(abort_code = 40, location = oan_bulletin::bulletin)]
+fun test_root_revocation_state_rejects_invalid_digest_length() {
+    bootstrap();
+    let mut scenario = ts::begin(META1);
+    setup_root_revocation_state(&mut scenario);
+
+    ts::next_tx(&mut scenario, ROOT_REVOCATION_PUBLISHER);
+    let bulletin_obj = ts::take_shared<bulletin::Bulletin>(&scenario);
+    let mut issuer_state = ts::take_shared<bulletin::IssuerRevocationState>(&scenario);
+    let clock_ref = ts::take_shared<Clock>(&scenario);
+    bulletin::publish_credential_revoked(
+        &bulletin_obj,
+        &mut issuer_state,
+        vector[0, 1, 2],
+        &clock_ref,
+        scenario.ctx(),
+    );
+    abort 78
+}
+
+#[test, expected_failure(abort_code = 38, location = oan_bulletin::bulletin)]
+fun test_root_revocation_state_rejects_duplicate_authorization_generation() {
+    bootstrap();
+    let mut scenario = ts::begin(META1);
+    setup_root_revocation_state(&mut scenario);
+
+    create_proposal_with_signer(
+        &mut scenario,
+        META1,
+        COMMITTEE_META_ADMIN,
+        ACTION_ROOT_ISSUER_STATE_CREATE,
+        @0x0,
+        ROOT_AUTHORITY_DID,
+        SUBJECT_NONE,
+        vector[],
+        b"policy-root-state-duplicate",
+        b"root-issuer-state-duplicate",
+        revocation_params_hash(
+            ACTION_ROOT_ISSUER_STATE_CREATE,
+            SUBJECT_NONE,
+            ROOT_AUTHORITY_DID,
+            1,
+            0,
+        ),
+        0,
+        0,
+        0,
+    );
+    approve_meta_revocation_proposal(&mut scenario, 3);
+    ts::next_tx(&mut scenario, META3);
+    let mut bulletin_obj = ts::take_shared<bulletin::Bulletin>(&scenario);
+    let clock_ref = ts::take_shared<Clock>(&scenario);
+    bulletin::execute_revocation_state_create(
+        &mut bulletin_obj,
+        3,
+        1,
+        0,
+        &clock_ref,
+        scenario.ctx(),
+    );
+    abort 79
+}
+
+#[test, expected_failure(abort_code = 11, location = oan_bulletin::bulletin)]
+fun test_generic_refresh_rejects_revocation_action() {
+    bootstrap();
+    let mut scenario = ts::begin(META1);
+    setup_root_revocation_state(&mut scenario);
+
+    create_proposal_with_signer(
+        &mut scenario,
+        META1,
+        COMMITTEE_META_ADMIN,
+        ACTION_ROOT_REVOCATION_ADDRESS_DISABLE,
+        @0x0,
+        ROOT_AUTHORITY_DID,
+        SUBJECT_NONE,
+        vector[],
+        b"policy-root-revocation-disable",
+        b"root-revocation-disable",
+        revocation_params_hash(
+            ACTION_ROOT_REVOCATION_ADDRESS_DISABLE,
+            SUBJECT_NONE,
+            ROOT_AUTHORITY_DID,
+            1,
+            1,
+        ),
+        0,
+        0,
+        0,
+    );
+    approve_meta_revocation_proposal(&mut scenario, 3);
+    ts::next_tx(&mut scenario, META3);
+    let mut bulletin_obj = ts::take_shared<bulletin::Bulletin>(&scenario);
+    let clock_ref = ts::take_shared<Clock>(&scenario);
+    bulletin::refresh_proposal_status(&mut bulletin_obj, 3, &clock_ref);
+    abort 80
+}
+
+#[test, expected_failure(abort_code = 37, location = oan_bulletin::bulletin)]
+fun test_state_update_rejects_proposal_for_a_different_issuer() {
+    bootstrap();
+    let mut scenario = ts::begin(META1);
+    setup_root_revocation_state(&mut scenario);
+
+    create_proposal_with_signer(
+        &mut scenario,
+        ADMIN1,
+        COMMITTEE_ADMIN,
+        ACTION_ISSUER_ROOT_PROXY,
+        @0x0,
+        REGISTRAR_DID,
+        SUBJECT_REGISTRAR,
+        vector[],
+        b"policy-registrar-root-proxy",
+        b"registrar-root-proxy",
+        revocation_params_hash(
+            ACTION_ISSUER_ROOT_PROXY,
+            SUBJECT_REGISTRAR,
+            REGISTRAR_DID,
+            1,
+            1,
+        ),
+        0,
+        0,
+        0,
+    );
+    vote_with_signer(&mut scenario, ADMIN1, 3, true);
+    vote_with_signer(&mut scenario, ADMIN2, 3, true);
+    ts::next_tx(&mut scenario, ADMIN2);
+    let mut bulletin_obj = ts::take_shared<bulletin::Bulletin>(&scenario);
+    let mut root_state = ts::take_shared<bulletin::IssuerRevocationState>(&scenario);
+    let clock_ref = ts::take_shared<Clock>(&scenario);
+    bulletin::execute_revocation_state_update(
+        &mut bulletin_obj,
+        &mut root_state,
+        3,
+        1,
+        1,
+        &clock_ref,
+    );
+    abort 81
+}
+
+#[test, expected_failure(abort_code = 11, location = oan_bulletin::bulletin)]
+fun test_revocation_state_create_rejects_legacy_governance_action() {
+    bootstrap();
+    let mut scenario = ts::begin(META1);
+    setup_root_revocation_state(&mut scenario);
+
+    create_proposal_with_signer(
+        &mut scenario,
+        ADMIN1,
+        COMMITTEE_ADMIN,
+        ACTION_REGISTRAR_AUTHORIZE,
+        @0x330,
+        REGISTRAR_DID,
+        SUBJECT_REGISTRAR,
+        vector[b"*"],
+        b"policy-registrar-authorize",
+        b"registrar-authorize",
+        b"registrar-authorize",
+        0,
+        0,
+        0,
+    );
+    vote_with_signer(&mut scenario, ADMIN1, 3, true);
+    vote_with_signer(&mut scenario, ADMIN2, 3, true);
+    ts::next_tx(&mut scenario, ADMIN2);
+    let mut bulletin_obj = ts::take_shared<bulletin::Bulletin>(&scenario);
+    let clock_ref = ts::take_shared<Clock>(&scenario);
+    bulletin::execute_revocation_state_create(
+        &mut bulletin_obj,
+        3,
+        1,
+        0,
+        &clock_ref,
+        scenario.ctx(),
+    );
+    abort 82
 }

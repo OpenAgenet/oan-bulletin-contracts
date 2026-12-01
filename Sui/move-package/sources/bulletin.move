@@ -11,6 +11,7 @@ use std::option;
 use std::type_name;
 use std::vector;
 use sui::clock::{Self as clock, Clock};
+use sui::dynamic_field;
 use sui::event;
 use sui::object::{Self as object, UID};
 use sui::package;
@@ -52,6 +53,12 @@ const E_NON_CANONICAL_AUTHORIZED_DOMAIN: u64 = 32;
 const E_WILDCARD_MIXED_AUTHORIZED_DOMAIN: u64 = 33;
 const E_ROOT_DID_UNCHANGED: u64 = 34;
 const E_INVALID_ROOT_DID_TARGET: u64 = 35;
+const E_REVOCATION_EXTENSION_DISABLED: u64 = 36;
+const E_REVOCATION_STATE_MISMATCH: u64 = 37;
+const E_REVOCATION_VERSION_CONFLICT: u64 = 38;
+const E_REVOCATION_SENDER_UNAUTHORIZED: u64 = 39;
+const E_REVOCATION_DIGEST_INVALID: u64 = 40;
+const E_REVOCATION_CONFIG_HASH_MISMATCH: u64 = 41;
 
 const MEMBER_ACTIVE: u8 = 1;
 const MEMBER_DISABLED: u8 = 2;
@@ -93,6 +100,17 @@ const ACTION_VC_ISSUER_SUSPEND: u8 = 42;
 const ACTION_VC_ISSUER_RECOVER: u8 = 43;
 const ACTION_VC_ISSUER_REVOKE: u8 = 44;
 const ACTION_ROOT_DID_ROTATE: u8 = 51;
+const ACTION_ROOT_REVOCATION_ADDRESS_SET: u8 = 61;
+const ACTION_ROOT_REVOCATION_ADDRESS_DISABLE: u8 = 62;
+const ACTION_ROOT_ISSUER_STATE_CREATE: u8 = 63;
+const ACTION_ISSUER_ROOT_PROXY: u8 = 71;
+const ACTION_ISSUER_ROOT_OR_ISSUER: u8 = 72;
+const ACTION_ISSUER_DIRECT: u8 = 73;
+const ACTION_ISSUER_REVOCATION_DISABLE: u8 = 74;
+
+const REVOCATION_MODE_ROOT_PROXY: u8 = 1;
+const REVOCATION_MODE_ROOT_OR_ISSUER: u8 = 2;
+const REVOCATION_MODE_ISSUER_DIRECT: u8 = 3;
 
 const PROPOSAL_PENDING: u8 = 1;
 const PROPOSAL_PASSED: u8 = 2;
@@ -213,6 +231,57 @@ public struct UpgradeManager has key, store {
     cap: package::UpgradeCap,
 }
 
+public struct RevocationExtensionKey has copy, drop, store {}
+
+public struct RevocationExtensionConfig has copy, drop, store {
+    enabled: bool,
+    root_publish_address: address,
+    config_version: u64,
+}
+
+public struct IssuerHistoryKey has copy, drop, store {
+    issuer_key: vector<u8>,
+    authorization_version: u64,
+}
+
+public struct IssuerCurrentKey has copy, drop, store {
+    issuer_key: vector<u8>,
+    subject_type: u8,
+}
+
+public struct IssuerStateReference has copy, drop, store {
+    authorization_version: u64,
+    state_id: object::ID,
+    active: bool,
+}
+
+public struct IssuerRevocationState has key {
+    id: UID,
+    bulletin_id: object::ID,
+    issuer_key: vector<u8>,
+    subject_type: u8,
+    authorization_version: u64,
+    publish_mode: u8,
+    issuer_publish_address: address,
+    last_sequence: u64,
+    enabled: bool,
+    config_version: u64,
+}
+
+public struct CredentialRevoked has copy, drop {
+    issuer_state_id: object::ID,
+    credential_id_digest: vector<u8>,
+    issuer_sequence: u64,
+}
+
+public struct RevocationConfigPayload has drop {
+    action_type: u8,
+    subject_type: u8,
+    target_did: vector<u8>,
+    issuer_authorization_version: u64,
+    expected_config_version: u64,
+}
+
 fun init(_: BULLETIN, ctx: &mut TxContext) {
     transfer::share_object(BulletinInitState {
         id: object::new(ctx),
@@ -293,6 +362,19 @@ public fun create_proposal(
     if (action_type == ACTION_ROOT_DID_ROTATE) {
         assert!(target_address == @0x0, E_INVALID_ROOT_DID_TARGET);
         assert!(target_did != bulletin.root_authority_did, E_ROOT_DID_UNCHANGED);
+    } else if (
+        action_type == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+        action_type == ACTION_ROOT_ISSUER_STATE_CREATE ||
+        action_type == ACTION_ISSUER_ROOT_PROXY ||
+        action_type == ACTION_ISSUER_REVOCATION_DISABLE
+    ) {
+        assert!(target_address == @0x0, E_REVOCATION_STATE_MISMATCH);
+    } else if (
+        action_type == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+        action_type == ACTION_ISSUER_ROOT_OR_ISSUER ||
+        action_type == ACTION_ISSUER_DIRECT
+    ) {
+        assert!(target_address != @0x0, E_REVOCATION_STATE_MISMATCH);
     };
     validate_proposal_inputs(
         action_type,
@@ -385,6 +467,7 @@ public fun refresh_proposal_status(
     let proposal_index = find_proposal_index(&bulletin.proposals, proposal_id);
     let proposal = *vector::borrow(&bulletin.proposals, proposal_index);
     assert!(proposal.status == PROPOSAL_PENDING, E_PROPOSAL_NOT_PENDING);
+    assert!(!is_revocation_action(proposal.action_type), E_INVALID_ACTION);
 
     let required_votes = proposal.required_approvals;
     if (proposal.approvals >= required_votes) {
@@ -405,6 +488,286 @@ public fun refresh_proposal_status(
         proposal_ref.status = PROPOSAL_EXPIRED_STATUS;
         proposal_ref.finalized_at_ms = now_ms;
     };
+}
+
+public fun execute_revocation_global_update(
+    bulletin: &mut Bulletin,
+    proposal_id: u64,
+    issuer_authorization_version: u64,
+    expected_config_version: u64,
+    clock_ref: &Clock,
+) {
+    let now_ms = clock::timestamp_ms(clock_ref);
+    touch_clock(bulletin, now_ms);
+    let proposal_index = find_proposal_index(&bulletin.proposals, proposal_id);
+    let proposal = *vector::borrow(&bulletin.proposals, proposal_index);
+    assert!(proposal.status == PROPOSAL_PENDING, E_PROPOSAL_NOT_PENDING);
+    assert!(proposal.approvals >= proposal.required_approvals, E_INVALID_ACTION);
+    assert!(
+        proposal.action_type == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+            proposal.action_type == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE,
+        E_INVALID_ACTION,
+    );
+    assert!(proposal.target_did == bulletin.root_authority_did, E_INVALID_ROOT_DID_TARGET);
+    assert_revocation_config_hash(&proposal, issuer_authorization_version, expected_config_version);
+    let key = RevocationExtensionKey {};
+    if (proposal.action_type == ACTION_ROOT_REVOCATION_ADDRESS_SET) {
+        if (dynamic_field::exists_(&bulletin.id, key)) {
+            let config = dynamic_field::borrow_mut<RevocationExtensionKey, RevocationExtensionConfig>(
+                &mut bulletin.id,
+                key,
+            );
+            assert!(config.config_version == expected_config_version, E_REVOCATION_VERSION_CONFLICT);
+            config.enabled = true;
+            config.root_publish_address = proposal.target_address;
+            config.config_version = config.config_version + 1;
+        } else {
+            assert!(expected_config_version == 0, E_REVOCATION_VERSION_CONFLICT);
+            dynamic_field::add(
+                &mut bulletin.id,
+                key,
+                RevocationExtensionConfig {
+                    enabled: true,
+                    root_publish_address: proposal.target_address,
+                    config_version: 1,
+                },
+            );
+        };
+    } else {
+        assert!(dynamic_field::exists_(&bulletin.id, key), E_REVOCATION_EXTENSION_DISABLED);
+        let config = dynamic_field::borrow_mut<RevocationExtensionKey, RevocationExtensionConfig>(
+            &mut bulletin.id,
+            key,
+        );
+        assert!(config.config_version == expected_config_version, E_REVOCATION_VERSION_CONFLICT);
+        config.enabled = false;
+        config.root_publish_address = @0x0;
+        config.config_version = config.config_version + 1;
+    };
+    finalize_revocation_proposal(bulletin, proposal_index, &proposal, now_ms);
+}
+
+public fun execute_revocation_state_create(
+    bulletin: &mut Bulletin,
+    proposal_id: u64,
+    issuer_authorization_version: u64,
+    expected_config_version: u64,
+    clock_ref: &Clock,
+    ctx: &mut TxContext,
+) {
+    let now_ms = clock::timestamp_ms(clock_ref);
+    touch_clock(bulletin, now_ms);
+    assert_revocation_extension_enabled(bulletin);
+    let proposal_index = find_proposal_index(&bulletin.proposals, proposal_id);
+    let proposal = *vector::borrow(&bulletin.proposals, proposal_index);
+    assert!(proposal.status == PROPOSAL_PENDING, E_PROPOSAL_NOT_PENDING);
+    assert!(proposal.approvals >= proposal.required_approvals, E_INVALID_ACTION);
+    assert!(
+        proposal.action_type == ACTION_ROOT_ISSUER_STATE_CREATE ||
+            proposal.action_type == ACTION_ISSUER_ROOT_PROXY,
+        E_INVALID_ACTION,
+    );
+    assert!(expected_config_version == 0, E_REVOCATION_VERSION_CONFLICT);
+    assert_revocation_config_hash(&proposal, issuer_authorization_version, expected_config_version);
+    let issuer_did = if (proposal.action_type == ACTION_ROOT_ISSUER_STATE_CREATE) {
+        assert!(proposal.subject_type == SUBJECT_NONE, E_INVALID_SUBJECT_TYPE);
+        assert!(proposal.target_did == bulletin.root_authority_did, E_REVOCATION_STATE_MISMATCH);
+        copy bulletin.root_authority_did
+    } else {
+        assert!(
+            subject_has_status(
+                &bulletin.subjects,
+                proposal.subject_type,
+                &proposal.target_did,
+                SUBJECT_ACTIVE,
+            ),
+            E_INVALID_SUBJECT_STATE,
+        );
+        copy proposal.target_did
+    };
+    let issuer_key = hash::sha2_256(copy issuer_did);
+    let history_key = IssuerHistoryKey {
+        issuer_key: copy issuer_key,
+        authorization_version: issuer_authorization_version,
+    };
+    assert!(!dynamic_field::exists_(&bulletin.id, history_key), E_REVOCATION_VERSION_CONFLICT);
+    let current_key = IssuerCurrentKey {
+        issuer_key: copy issuer_key,
+        subject_type: proposal.subject_type,
+    };
+    if (dynamic_field::exists_(&bulletin.id, current_key)) {
+        let current = dynamic_field::borrow<IssuerCurrentKey, IssuerStateReference>(
+            &bulletin.id,
+            current_key,
+        );
+        assert!(!current.active, E_REVOCATION_VERSION_CONFLICT);
+        assert!(
+            issuer_authorization_version == current.authorization_version + 1,
+            E_REVOCATION_VERSION_CONFLICT,
+        );
+    } else {
+        assert!(issuer_authorization_version == 1, E_REVOCATION_VERSION_CONFLICT);
+    };
+    let state = IssuerRevocationState {
+        id: object::new(ctx),
+        bulletin_id: object::id(bulletin),
+        issuer_key: copy issuer_key,
+        subject_type: proposal.subject_type,
+        authorization_version: issuer_authorization_version,
+        publish_mode: REVOCATION_MODE_ROOT_PROXY,
+        issuer_publish_address: @0x0,
+        last_sequence: 0,
+        enabled: true,
+        config_version: 1,
+    };
+    let state_id = object::id(&state);
+    dynamic_field::add(&mut bulletin.id, history_key, state_id);
+    let reference = IssuerStateReference {
+        authorization_version: issuer_authorization_version,
+        state_id,
+        active: true,
+    };
+    if (dynamic_field::exists_(&bulletin.id, current_key)) {
+        *dynamic_field::borrow_mut<IssuerCurrentKey, IssuerStateReference>(
+            &mut bulletin.id,
+            current_key,
+        ) = reference;
+    } else {
+        dynamic_field::add(&mut bulletin.id, current_key, reference);
+    };
+    finalize_revocation_proposal(bulletin, proposal_index, &proposal, now_ms);
+    transfer::share_object(state);
+}
+
+public fun execute_revocation_state_update(
+    bulletin: &mut Bulletin,
+    state: &mut IssuerRevocationState,
+    proposal_id: u64,
+    issuer_authorization_version: u64,
+    expected_config_version: u64,
+    clock_ref: &Clock,
+) {
+    let now_ms = clock::timestamp_ms(clock_ref);
+    touch_clock(bulletin, now_ms);
+    assert_revocation_extension_enabled(bulletin);
+    let proposal_index = find_proposal_index(&bulletin.proposals, proposal_id);
+    let proposal = *vector::borrow(&bulletin.proposals, proposal_index);
+    assert!(proposal.status == PROPOSAL_PENDING, E_PROPOSAL_NOT_PENDING);
+    assert!(proposal.approvals >= proposal.required_approvals, E_INVALID_ACTION);
+    assert!(
+        proposal.action_type == ACTION_ISSUER_ROOT_PROXY ||
+            proposal.action_type == ACTION_ISSUER_ROOT_OR_ISSUER ||
+            proposal.action_type == ACTION_ISSUER_DIRECT ||
+            proposal.action_type == ACTION_ISSUER_REVOCATION_DISABLE,
+        E_INVALID_ACTION,
+    );
+    assert_revocation_config_hash(&proposal, issuer_authorization_version, expected_config_version);
+    assert_state_is_current(bulletin, state);
+    assert!(proposal.subject_type == state.subject_type, E_REVOCATION_STATE_MISMATCH);
+    assert!(hash::sha2_256(copy proposal.target_did) == state.issuer_key, E_REVOCATION_STATE_MISMATCH);
+    assert!(state.authorization_version == issuer_authorization_version, E_REVOCATION_VERSION_CONFLICT);
+    assert!(state.config_version == expected_config_version, E_REVOCATION_VERSION_CONFLICT);
+    if (proposal.action_type == ACTION_ISSUER_ROOT_PROXY) {
+        state.publish_mode = REVOCATION_MODE_ROOT_PROXY;
+        state.issuer_publish_address = @0x0;
+        state.enabled = true;
+    } else if (proposal.action_type == ACTION_ISSUER_ROOT_OR_ISSUER) {
+        state.publish_mode = REVOCATION_MODE_ROOT_OR_ISSUER;
+        state.issuer_publish_address = proposal.target_address;
+        state.enabled = true;
+    } else if (proposal.action_type == ACTION_ISSUER_DIRECT) {
+        state.publish_mode = REVOCATION_MODE_ISSUER_DIRECT;
+        state.issuer_publish_address = proposal.target_address;
+        state.enabled = true;
+    } else {
+        state.enabled = false;
+        deactivate_current_binding(bulletin, &state.issuer_key, state.subject_type);
+    };
+    state.config_version = state.config_version + 1;
+    finalize_revocation_proposal(bulletin, proposal_index, &proposal, now_ms);
+}
+
+public fun publish_credential_revoked(
+    bulletin: &Bulletin,
+    state: &mut IssuerRevocationState,
+    credential_id_digest: vector<u8>,
+    clock_ref: &Clock,
+    ctx: &TxContext,
+) {
+    assert!(vector::length(&credential_id_digest) == 32, E_REVOCATION_DIGEST_INVALID);
+    assert_revocation_extension_enabled(bulletin);
+    assert_state_is_current(bulletin, state);
+    assert!(state.enabled, E_REVOCATION_EXTENSION_DISABLED);
+    assert_issuer_governance_active(bulletin, state, clock::timestamp_ms(clock_ref));
+    let config = dynamic_field::borrow<RevocationExtensionKey, RevocationExtensionConfig>(
+        &bulletin.id,
+        RevocationExtensionKey {},
+    );
+    let sender = tx_context::sender(ctx);
+    let root_allowed =
+        state.publish_mode == REVOCATION_MODE_ROOT_PROXY ||
+        state.publish_mode == REVOCATION_MODE_ROOT_OR_ISSUER;
+    let issuer_allowed =
+        state.publish_mode == REVOCATION_MODE_ISSUER_DIRECT ||
+        state.publish_mode == REVOCATION_MODE_ROOT_OR_ISSUER;
+    assert!(
+        (root_allowed && sender == config.root_publish_address) ||
+            (issuer_allowed && sender == state.issuer_publish_address),
+        E_REVOCATION_SENDER_UNAUTHORIZED,
+    );
+    state.last_sequence = state.last_sequence + 1;
+    event::emit(CredentialRevoked {
+        issuer_state_id: object::id(state),
+        credential_id_digest,
+        issuer_sequence: state.last_sequence,
+    });
+}
+
+public fun revocation_extension_enabled(bulletin: &Bulletin): bool {
+    let key = RevocationExtensionKey {};
+    dynamic_field::exists_(&bulletin.id, key) &&
+        dynamic_field::borrow<RevocationExtensionKey, RevocationExtensionConfig>(
+            &bulletin.id,
+            key,
+        ).enabled
+}
+
+public fun root_revocation_publish_address(bulletin: &Bulletin): address {
+    let key = RevocationExtensionKey {};
+    assert!(dynamic_field::exists_(&bulletin.id, key), E_REVOCATION_EXTENSION_DISABLED);
+    dynamic_field::borrow<RevocationExtensionKey, RevocationExtensionConfig>(
+        &bulletin.id,
+        key,
+    ).root_publish_address
+}
+
+public fun revocation_config_version(bulletin: &Bulletin): u64 {
+    let key = RevocationExtensionKey {};
+    assert!(dynamic_field::exists_(&bulletin.id, key), E_REVOCATION_EXTENSION_DISABLED);
+    dynamic_field::borrow<RevocationExtensionKey, RevocationExtensionConfig>(
+        &bulletin.id,
+        key,
+    ).config_version
+}
+
+public fun issuer_revocation_state_id(state: &IssuerRevocationState): object::ID {
+    object::id(state)
+}
+
+public fun issuer_revocation_sequence(state: &IssuerRevocationState): u64 {
+    state.last_sequence
+}
+
+public fun issuer_revocation_config_version(state: &IssuerRevocationState): u64 {
+    state.config_version
+}
+
+public fun issuer_revocation_enabled(state: &IssuerRevocationState): bool {
+    state.enabled
+}
+
+public fun issuer_revocation_publish_mode(state: &IssuerRevocationState): u8 {
+    state.publish_mode
 }
 
 public fun admin_threshold(bulletin: &Bulletin): u64 {
@@ -771,7 +1134,12 @@ fun validate_proposal_inputs(
     assert!(vector::length(metadata_hash) <= MAX_HASH_BYTES, E_INPUT_TOO_LARGE);
     assert!(vector::length(params_hash) <= MAX_HASH_BYTES, E_INPUT_TOO_LARGE);
     if (subject_type == SUBJECT_NONE) {
-        if (action_type == ACTION_ROOT_DID_ROTATE) {
+        if (
+            action_type == ACTION_ROOT_DID_ROTATE ||
+            action_type == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+            action_type == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+            action_type == ACTION_ROOT_ISSUER_STATE_CREATE
+        ) {
             assert!(vector::length(target_did) > 0, E_EMPTY_SUBJECT_DID);
             assert!(vector::length(target_did) <= MAX_ROOT_AUTHORITY_DID_BYTES, E_INPUT_TOO_LARGE);
         } else {
@@ -865,8 +1233,23 @@ fun validate_action_subject(action_type: u8, subject_type: u8) {
         action_type == ACTION_VC_ISSUER_RECOVER || action_type == ACTION_VC_ISSUER_REVOKE
     ) {
         assert!(subject_type == SUBJECT_VC_ISSUER, E_INVALID_SUBJECT_TYPE);
-    } else if (action_type == ACTION_ROOT_DID_ROTATE) {
+    } else if (
+        action_type == ACTION_ROOT_DID_ROTATE ||
+        action_type == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+        action_type == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+        action_type == ACTION_ROOT_ISSUER_STATE_CREATE
+    ) {
         assert!(subject_type == SUBJECT_NONE, E_INVALID_SUBJECT_TYPE);
+    } else if (
+        action_type == ACTION_ISSUER_ROOT_PROXY ||
+        action_type == ACTION_ISSUER_ROOT_OR_ISSUER ||
+        action_type == ACTION_ISSUER_DIRECT ||
+        action_type == ACTION_ISSUER_REVOCATION_DISABLE
+    ) {
+        assert!(
+            subject_type == SUBJECT_REGISTRAR || subject_type == SUBJECT_VC_ISSUER,
+            E_INVALID_SUBJECT_TYPE,
+        );
     } else {
         abort E_INVALID_ACTION
     }
@@ -892,11 +1275,168 @@ fun expected_committee_for_action(action_type: u8): u8 {
         action_type == ACTION_VC_ISSUER_REVOKE
     ) {
         COMMITTEE_ADMIN
-    } else if (action_type == ACTION_ROOT_DID_ROTATE) {
+    } else if (
+        action_type == ACTION_ROOT_DID_ROTATE ||
+        action_type == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+        action_type == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+        action_type == ACTION_ROOT_ISSUER_STATE_CREATE
+    ) {
         COMMITTEE_META_ADMIN
+    } else if (
+        action_type == ACTION_ISSUER_ROOT_PROXY ||
+        action_type == ACTION_ISSUER_ROOT_OR_ISSUER ||
+        action_type == ACTION_ISSUER_DIRECT ||
+        action_type == ACTION_ISSUER_REVOCATION_DISABLE
+    ) {
+        COMMITTEE_ADMIN
     } else {
         abort E_INVALID_ACTION
     }
+}
+
+fun is_revocation_action(action_type: u8): bool {
+    action_type == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+        action_type == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+        action_type == ACTION_ROOT_ISSUER_STATE_CREATE ||
+        action_type == ACTION_ISSUER_ROOT_PROXY ||
+        action_type == ACTION_ISSUER_ROOT_OR_ISSUER ||
+        action_type == ACTION_ISSUER_DIRECT ||
+        action_type == ACTION_ISSUER_REVOCATION_DISABLE
+}
+
+fun assert_revocation_config_hash(
+    proposal: &Proposal,
+    issuer_authorization_version: u64,
+    expected_config_version: u64,
+) {
+    let payload = RevocationConfigPayload {
+        action_type: proposal.action_type,
+        subject_type: proposal.subject_type,
+        target_did: copy proposal.target_did,
+        issuer_authorization_version,
+        expected_config_version,
+    };
+    assert!(
+        hash::sha2_256(bcs::to_bytes(&payload)) == proposal.params_hash,
+        E_REVOCATION_CONFIG_HASH_MISMATCH,
+    );
+}
+
+fun assert_revocation_extension_enabled(bulletin: &Bulletin) {
+    let key = RevocationExtensionKey {};
+    assert!(dynamic_field::exists_(&bulletin.id, key), E_REVOCATION_EXTENSION_DISABLED);
+    assert!(
+        dynamic_field::borrow<RevocationExtensionKey, RevocationExtensionConfig>(
+            &bulletin.id,
+            key,
+        ).enabled,
+        E_REVOCATION_EXTENSION_DISABLED,
+    );
+}
+
+fun assert_state_is_current(bulletin: &Bulletin, state: &IssuerRevocationState) {
+    assert!(state.bulletin_id == object::id(bulletin), E_REVOCATION_STATE_MISMATCH);
+    let history_key = IssuerHistoryKey {
+        issuer_key: copy state.issuer_key,
+        authorization_version: state.authorization_version,
+    };
+    assert!(dynamic_field::exists_(&bulletin.id, history_key), E_REVOCATION_STATE_MISMATCH);
+    assert!(
+        *dynamic_field::borrow<IssuerHistoryKey, object::ID>(&bulletin.id, history_key) == object::id(state),
+        E_REVOCATION_STATE_MISMATCH,
+    );
+    let current_key = IssuerCurrentKey {
+        issuer_key: copy state.issuer_key,
+        subject_type: state.subject_type,
+    };
+    assert!(dynamic_field::exists_(&bulletin.id, current_key), E_REVOCATION_STATE_MISMATCH);
+    let current = dynamic_field::borrow<IssuerCurrentKey, IssuerStateReference>(
+        &bulletin.id,
+        current_key,
+    );
+    assert!(
+        current.active &&
+            current.authorization_version == state.authorization_version &&
+            current.state_id == object::id(state),
+        E_REVOCATION_STATE_MISMATCH,
+    );
+}
+
+fun assert_issuer_governance_active(
+    bulletin: &Bulletin,
+    state: &IssuerRevocationState,
+    now_ms: u64,
+) {
+    if (state.subject_type == SUBJECT_NONE) {
+        assert!(
+            state.issuer_key == hash::sha2_256(copy bulletin.root_authority_did),
+            E_INVALID_SUBJECT_STATE,
+        );
+    } else {
+        let count = vector::length(&bulletin.subjects);
+        let mut found = false;
+        let mut i = 0;
+        while (i < count) {
+            let subject = vector::borrow(&bulletin.subjects, i);
+            if (
+                subject.subject_type == state.subject_type &&
+                hash::sha2_256(copy subject.subject_did) == state.issuer_key
+            ) {
+                found =
+                    subject.status == SUBJECT_ACTIVE &&
+                    (subject.effective_from_ms == 0 || subject.effective_from_ms <= now_ms) &&
+                    (subject.expires_at_ms == 0 || now_ms < subject.expires_at_ms);
+            };
+            i = i + 1;
+        };
+        assert!(found, E_INVALID_SUBJECT_STATE);
+    };
+}
+
+fun deactivate_current_binding(
+    bulletin: &mut Bulletin,
+    issuer_key: &vector<u8>,
+    subject_type: u8,
+) {
+    let key = IssuerCurrentKey {
+        issuer_key: *issuer_key,
+        subject_type,
+    };
+    assert!(dynamic_field::exists_(&bulletin.id, key), E_REVOCATION_STATE_MISMATCH);
+    dynamic_field::borrow_mut<IssuerCurrentKey, IssuerStateReference>(
+        &mut bulletin.id,
+        key,
+    ).active = false;
+}
+
+fun deactivate_current_binding_if_present(
+    bulletin: &mut Bulletin,
+    issuer_key: vector<u8>,
+    subject_type: u8,
+) {
+    let extension_key = RevocationExtensionKey {};
+    if (!dynamic_field::exists_(&bulletin.id, extension_key)) {
+        return
+    };
+    let key = IssuerCurrentKey { issuer_key, subject_type };
+    if (dynamic_field::exists_(&bulletin.id, key)) {
+        dynamic_field::borrow_mut<IssuerCurrentKey, IssuerStateReference>(
+            &mut bulletin.id,
+            key,
+        ).active = false;
+    };
+}
+
+fun finalize_revocation_proposal(
+    bulletin: &mut Bulletin,
+    proposal_index: u64,
+    proposal: &Proposal,
+    now_ms: u64,
+) {
+    let proposal_ref = vector::borrow_mut(&mut bulletin.proposals, proposal_index);
+    proposal_ref.status = PROPOSAL_PASSED;
+    proposal_ref.finalized_at_ms = now_ms;
+    emit_execution_event(bulletin, proposal, now_ms);
 }
 
 fun assert_is_active_member(bulletin: &Bulletin, committee_type: u8, addr: address) {
@@ -1072,6 +1612,9 @@ fun find_oldest_finalized_proposal_index(proposals: &vector<Proposal>): option::
 }
 
 fun can_apply_passed_proposal(bulletin: &Bulletin, proposal: &Proposal): bool {
+    if (is_revocation_action(proposal.action_type)) {
+        return false
+    };
     if (proposal.action_type == ACTION_META_ADD) {
         option::is_none(&find_member_index_opt(&bulletin.meta_admins, proposal.target_address)) &&
             count_configured_members(&bulletin.meta_admins) < MAX_CONFIGURED_META_ADMINS
@@ -1212,11 +1755,26 @@ fun apply_passed_proposal(bulletin: &mut Bulletin, proposal: Proposal, now_ms: u
         bulletin.admin_threshold = proposal.threshold_value;
     } else if (proposal.action_type == ACTION_ROOT_DID_ROTATE) {
         let previous_root_did = copy bulletin.root_authority_did;
+        deactivate_current_binding_if_present(
+            bulletin,
+            hash::sha2_256(copy previous_root_did),
+            SUBJECT_NONE,
+        );
         bulletin.root_authority_did = proposal.target_did;
         emit_root_rotation_event(bulletin, &proposal, previous_root_did, now_ms);
         return
     } else {
         apply_subject_proposal(bulletin, &proposal, now_ms);
+        if (
+            proposal.action_type == ACTION_REGISTRAR_REVOKE ||
+            proposal.action_type == ACTION_VC_ISSUER_REVOKE
+        ) {
+            deactivate_current_binding_if_present(
+                bulletin,
+                hash::sha2_256(copy proposal.target_did),
+                proposal.subject_type,
+            );
+        };
     };
     emit_execution_event(bulletin, &proposal, now_ms);
 }
