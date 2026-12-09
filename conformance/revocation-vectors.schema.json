@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openagenet.xyz/schemas/bulletin-revocation-vectors.json",
+  "title": "OAN bulletin revocation conformance vectors",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "baselineVersion", "actions", "eventFields", "cases"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "baselineVersion": { "type": "string", "minLength": 1 },
+    "actions": { "type": "object" },
+    "eventFields": {
+      "type": "array",
+      "const": ["issuerStateId", "credentialIdDigest", "issuerSequence"]
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["caseId"],
+        "properties": {
+          "caseId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+          "steps": { "type": "array", "items": { "type": "string" } },
+          "expectedSequences": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+          "allowedWriter": { "type": "string" },
+          "rejectedWriter": { "type": "string" },
+          "failureClass": { "type": "string" },
+          "authorizationVersions": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+          "newSequenceStartsAt": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "baselineVersion": "sui-3cb3d55",
+  "actions": {
+    "rootAddressSet": 61,
+    "rootAddressDisable": 62,
+    "rootStateCreate": 63,
+    "issuerRootProxy": 71,
+    "issuerRootOrIssuer": 72,
+    "issuerDirect": 73,
+    "issuerDisable": 74
+  },
+  "eventFields": [
+    "issuerStateId",
+    "credentialIdDigest",
+    "issuerSequence"
+  ],
+  "cases": [
+    {
+      "caseId": "root-proxy-happy-path",
+      "steps": ["enable", "create-root-generation", "publish", "publish"],
+      "expectedSequences": [1, 2]
+    },
+    {
+      "caseId": "issuer-direct-writer",
+      "steps": ["authorize-issuer", "create-issuer-generation", "set-direct", "publish"],
+      "allowedWriter": "issuer",
+      "rejectedWriter": "root"
+    },
+    {
+      "caseId": "shared-writers",
+      "steps": ["set-root-or-issuer", "publish-root", "publish-issuer"],
+      "expectedSequences": [1, 2]
+    },
+    {
+      "caseId": "stale-config-version",
+      "failureClass": "version-conflict"
+    },
+    {
+      "caseId": "governance-revoked-issuer",
+      "steps": ["revoke-issuer", "publish"],
+      "failureClass": "issuer-inactive"
+    },
+    {
+      "caseId": "new-generation-after-disable",
+      "steps": ["disable-generation", "create-next-generation"],
+      "authorizationVersions": [1, 2],
+      "newSequenceStartsAt": 0
+    }
+  ]
+}

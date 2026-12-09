@@ -9,6 +9,8 @@ let STATE_KEY = "oan:bulletin:state";
 let PROPOSAL_PREFIX = "oan:bulletin:proposal:";
 let SUBJECT_PREFIX = "oan:bulletin:subject:";
 let EVENT_PREFIX = "oan:bulletin:event:";
+let REVOCATION_STATE_PREFIX = "oan:bulletin:v2:revocation-state:";
+let REVOCATION_BINDING_PREFIX = "oan:bulletin:v2:revocation-binding:";
 let MAX_SAFE_INTEGER = 9007199254740991;
 
 let MEMBER_ACTIVE = 1;
@@ -47,6 +49,16 @@ let ACTION_VC_ISSUER_SUSPEND = 42;
 let ACTION_VC_ISSUER_RECOVER = 43;
 let ACTION_VC_ISSUER_REVOKE = 44;
 let ACTION_ROOT_DID_ROTATE = 51;
+let ACTION_ROOT_REVOCATION_ADDRESS_SET = 61;
+let ACTION_ROOT_REVOCATION_ADDRESS_DISABLE = 62;
+let ACTION_ROOT_ISSUER_STATE_CREATE = 63;
+let ACTION_ISSUER_ROOT_PROXY = 71;
+let ACTION_ISSUER_ROOT_OR_ISSUER = 72;
+let ACTION_ISSUER_DIRECT = 73;
+let ACTION_ISSUER_REVOCATION_DISABLE = 74;
+let REVOCATION_MODE_ROOT_PROXY = 1;
+let REVOCATION_MODE_ROOT_OR_ISSUER = 2;
+let REVOCATION_MODE_ISSUER_DIRECT = 3;
 let PROPOSAL_PENDING = 1;
 let PROPOSAL_PASSED = 2;
 let PROPOSAL_EXPIRED = 3;
@@ -144,6 +156,7 @@ function storeJson(key, value) {
 function loadState() {
     let state = loadJson(STATE_KEY);
     requireThat(state !== null, "bulletin not initialized");
+    requireThat(state.schemaVersion === 2, "MIGRATION_REQUIRED: run migrateStateV2");
     return state;
 }
 
@@ -153,6 +166,14 @@ function storeProposal(proposal) { storeJson(proposalKey(proposal.proposalId), p
 function subjectKey(type, did) { return SUBJECT_PREFIX + Utils.sha256(String(type) + ":" + did, 1); }
 function loadSubject(type, did) { return loadJson(subjectKey(type, did)); }
 function storeSubject(subject) { storeJson(subjectKey(subject.subjectType, subject.subjectDid), subject); }
+function digest(value) { return Utils.sha256(String(value), 1); }
+function issuerBindingKey(subjectType, issuerKey) { return REVOCATION_BINDING_PREFIX + String(subjectType) + ":" + issuerKey; }
+function loadIssuerState(stateId) { return loadJson(REVOCATION_STATE_PREFIX + stateId); }
+function storeIssuerState(issuerState) { storeJson(REVOCATION_STATE_PREFIX + issuerState.stateId, issuerState); }
+function loadIssuerBinding(subjectType, issuerKey) { return loadJson(issuerBindingKey(subjectType, issuerKey)); }
+function storeIssuerBinding(subjectType, issuerKey, binding) { storeJson(issuerBindingKey(subjectType, issuerKey), binding); }
+function deactivateIssuerBinding(subjectType, issuerDid) { let key = digest(issuerDid); let binding = loadIssuerBinding(subjectType, key); if (binding !== null) { binding.active = false; storeIssuerBinding(subjectType, key, binding); } }
+function isRevocationAction(action) { return action >= 61 && action <= 63 || action >= 71 && action <= 74; }
 
 function findMember(members, address) {
     let i = 0;
@@ -199,16 +220,18 @@ function isRecover(action) { return action === ACTION_REGISTRAR_RECOVER || actio
 function isRevoke(action) { return action === ACTION_REGISTRAR_REVOKE || action === ACTION_DISCOVERY_REVOKE || action === ACTION_VC_ISSUER_REVOKE; }
 
 function expectedCommittee(action) {
-    if (isMemberAction(action) || action === ACTION_ADMIN_THRESHOLD_UPDATE || action === ACTION_ROOT_DID_ROTATE) { return COMMITTEE_META_ADMIN; }
+    if (isMemberAction(action) || action === ACTION_ADMIN_THRESHOLD_UPDATE || action === ACTION_ROOT_DID_ROTATE || action >= 61 && action <= 63) { return COMMITTEE_META_ADMIN; }
     if ((action >= 21 && action <= 25) || (action >= 31 && action <= 35) || (action >= 41 && action <= 44)) { return COMMITTEE_ADMIN; }
+    if (action >= 71 && action <= 74) { return COMMITTEE_ADMIN; }
     throw "invalid action";
 }
 
 function validateActionSubject(action, subjectType) {
-    if (isMemberAction(action) || action === ACTION_ADMIN_THRESHOLD_UPDATE || action === ACTION_ROOT_DID_ROTATE) { requireThat(subjectType === SUBJECT_NONE, "invalid subject type"); }
+    if (isMemberAction(action) || action === ACTION_ADMIN_THRESHOLD_UPDATE || action === ACTION_ROOT_DID_ROTATE || action >= 61 && action <= 63) { requireThat(subjectType === SUBJECT_NONE, "invalid subject type"); }
     else if (action >= 21 && action <= 25) { requireThat(subjectType === SUBJECT_REGISTRAR, "invalid subject type"); }
     else if (action >= 31 && action <= 35) { requireThat(subjectType === SUBJECT_DISCOVERY, "invalid subject type"); }
     else if (action >= 41 && action <= 44) { requireThat(subjectType === SUBJECT_VC_ISSUER, "invalid subject type"); }
+    else if (action >= 71 && action <= 74) { requireThat(subjectType === SUBJECT_REGISTRAR || subjectType === SUBJECT_VC_ISSUER, "invalid subject type"); }
     else { throw "invalid action"; }
 }
 
@@ -231,7 +254,7 @@ function validateProposalInput(input, nowMs) {
     requireThat(input.metadataHash.length > 0 && input.paramsHash.length > 0, "required hash empty");
     requireThat(utf8Length(input.policyHash) <= MAX_HASH_BYTES && utf8Length(input.metadataHash) <= MAX_HASH_BYTES && utf8Length(input.paramsHash) <= MAX_HASH_BYTES, "hash too large");
     if (input.subjectType === SUBJECT_NONE) {
-        if (input.actionType === ACTION_ROOT_DID_ROTATE) { requireThat(utf8Length(input.targetDid) > 0 && utf8Length(input.targetDid) <= MAX_ROOT_AUTHORITY_DID_BYTES, "invalid root DID"); }
+        if (input.actionType === ACTION_ROOT_DID_ROTATE || input.actionType >= 61 && input.actionType <= 63) { requireThat(utf8Length(input.targetDid) > 0 && utf8Length(input.targetDid) <= MAX_ROOT_AUTHORITY_DID_BYTES, "invalid root DID"); }
         else { requireThat(input.targetDid === "", "unexpected DID"); }
         requireThat(input.authorizedDomains.length === 0, "unexpected domains");
         return;
@@ -278,6 +301,8 @@ function createProposal(state, params, nowMs) {
     };
     if (input.targetAddress !== "") { requireThat(Utils.addressCheck(input.targetAddress), "invalid target address"); }
     if (action === ACTION_ROOT_DID_ROTATE) { requireThat(input.targetAddress === "", "invalid root DID target"); requireThat(input.targetDid !== state.rootAuthorityDid, "root DID unchanged"); }
+    else if (action === ACTION_ROOT_REVOCATION_ADDRESS_DISABLE || action === ACTION_ROOT_ISSUER_STATE_CREATE || action === ACTION_ISSUER_ROOT_PROXY || action === ACTION_ISSUER_REVOCATION_DISABLE) { requireThat(input.targetAddress === "", "invalid revocation target"); }
+    else if (action === ACTION_ROOT_REVOCATION_ADDRESS_SET || action === ACTION_ISSUER_ROOT_OR_ISSUER || action === ACTION_ISSUER_DIRECT) { requireThat(input.targetAddress !== "", "invalid revocation target"); }
     validateProposalInput(input, nowMs);
     pruneFinalized(state);
     requireThat(state.pendingProposalCount < MAX_PENDING_PROPOSALS, "too many pending proposals");
@@ -342,7 +367,7 @@ function applySubject(proposal, nowMs) {
         if (isDomainsUpdate(proposal.actionType)) { subject.authorizedDomains = proposal.authorizedDomains; }
         else if (isSuspend(proposal.actionType)) { subject.status = SUBJECT_SUSPENDED; }
         else if (isRecover(proposal.actionType)) { subject.status = SUBJECT_ACTIVE; }
-        else if (isRevoke(proposal.actionType)) { subject.status = SUBJECT_REVOKED; }
+        else if (isRevoke(proposal.actionType)) { subject.status = SUBJECT_REVOKED; deactivateIssuerBinding(proposal.subjectType, proposal.targetDid); }
         subject.policyHash = proposal.policyHash;
         subject.metadataHash = proposal.metadataHash;
         subject.version += 1;
@@ -383,7 +408,7 @@ function applyProposal(state, proposal, nowMs) {
     else if (proposal.actionType === ACTION_ADMIN_ENABLE) { updateMember(state.admins, proposal.targetAddress, MEMBER_ACTIVE); }
     else if (proposal.actionType === ACTION_ADMIN_REMOVE) { updateMember(state.admins, proposal.targetAddress, MEMBER_REMOVED); }
     else if (proposal.actionType === ACTION_ADMIN_THRESHOLD_UPDATE) { state.adminThreshold = proposal.thresholdValue; }
-    else if (proposal.actionType === ACTION_ROOT_DID_ROTATE) { let previous = state.rootAuthorityDid; state.rootAuthorityDid = proposal.targetDid; emitExecution(state, proposal, nowMs, previous, null); return; }
+    else if (proposal.actionType === ACTION_ROOT_DID_ROTATE) { let previous = state.rootAuthorityDid; deactivateIssuerBinding(SUBJECT_NONE, previous); state.rootAuthorityDid = proposal.targetDid; emitExecution(state, proposal, nowMs, previous, null); return; }
     else { subject = applySubject(proposal, nowMs); }
     emitExecution(state, proposal, nowMs, state.rootAuthorityDid, subject);
 }
@@ -391,6 +416,7 @@ function applyProposal(state, proposal, nowMs) {
 function refresh(state, params, nowMs) {
     let proposal = loadProposal(Number(params.proposalId));
     requireThat(proposal.status === PROPOSAL_PENDING, "proposal not pending");
+    requireThat(!isRevocationAction(proposal.actionType), "revocation action requires dedicated executor");
     if (proposal.approvals >= proposal.requiredApprovals) {
         proposal.finalizedAtMs = nowMs;
         state.pendingProposalCount -= 1;
@@ -404,6 +430,108 @@ function refresh(state, params, nowMs) {
         state.pendingProposalCount -= 1;
         storeProposal(proposal);
     }
+}
+
+function revocationParamsHash(actionType, subjectType, targetDid, authorizationVersion, configVersion) {
+    return digest(JSON.stringify([Number(actionType), Number(subjectType), String(targetDid), Number(authorizationVersion), Number(configVersion)]));
+}
+
+function assertRevocationEnabled(state) { requireThat(state.revocationConfig !== undefined && state.revocationConfig.exists && state.revocationConfig.enabled, "revocation extension disabled"); }
+
+function approvedRevocationProposal(params) {
+    let proposal = loadProposal(Number(params.proposalId));
+    requireThat(proposal.status === PROPOSAL_PENDING && isRevocationAction(proposal.actionType), "invalid revocation proposal");
+    requireThat(proposal.approvals >= proposal.requiredApprovals, "insufficient approvals");
+    requireThat(proposal.paramsHash === revocationParamsHash(proposal.actionType, proposal.subjectType, proposal.targetDid, params.issuerAuthorizationVersion, params.expectedConfigVersion), "revocation config hash mismatch");
+    return proposal;
+}
+
+function finalizeRevocationProposal(state, proposal, nowMs) {
+    proposal.status = PROPOSAL_PASSED;
+    proposal.finalizedAtMs = nowMs;
+    state.pendingProposalCount -= 1;
+    storeProposal(proposal);
+    emitExecution(state, proposal, nowMs, state.rootAuthorityDid, proposal.subjectType === SUBJECT_NONE ? null : loadSubject(proposal.subjectType, proposal.targetDid));
+}
+
+function executeRevocationGlobalUpdate(state, params, nowMs) {
+    let proposal = approvedRevocationProposal(params);
+    requireThat(proposal.actionType === ACTION_ROOT_REVOCATION_ADDRESS_SET || proposal.actionType === ACTION_ROOT_REVOCATION_ADDRESS_DISABLE, "invalid revocation action");
+    requireThat(proposal.targetDid === state.rootAuthorityDid, "root DID mismatch");
+    let expected = safeUInt(Number(params.expectedConfigVersion), "invalid config version");
+    let config = state.revocationConfig;
+    if (proposal.actionType === ACTION_ROOT_REVOCATION_ADDRESS_SET) {
+        if (config.exists) { requireThat(config.configVersion === expected && config.configVersion < MAX_SAFE_INTEGER, "revocation version conflict"); config.enabled = true; config.rootPublishAddress = proposal.targetAddress; config.configVersion += 1; }
+        else { requireThat(expected === 0, "revocation version conflict"); state.revocationConfig = { exists: true, enabled: true, rootPublishAddress: proposal.targetAddress, configVersion: 1 }; }
+    } else {
+        requireThat(config.exists, "revocation extension disabled");
+        requireThat(config.configVersion === expected && config.configVersion < MAX_SAFE_INTEGER, "revocation version conflict");
+        config.enabled = false; config.rootPublishAddress = ""; config.configVersion += 1;
+    }
+    finalizeRevocationProposal(state, proposal, nowMs);
+}
+
+function executeRevocationStateCreate(state, params, nowMs) {
+    assertRevocationEnabled(state);
+    let proposal = approvedRevocationProposal(params);
+    requireThat(proposal.actionType === ACTION_ROOT_ISSUER_STATE_CREATE || proposal.actionType === ACTION_ISSUER_ROOT_PROXY, "invalid revocation action");
+    requireThat(Number(params.expectedConfigVersion) === 0, "revocation version conflict");
+    if (proposal.actionType === ACTION_ROOT_ISSUER_STATE_CREATE) { requireThat(proposal.targetDid === state.rootAuthorityDid, "issuer state mismatch"); }
+    else { let subject = loadSubject(proposal.subjectType, proposal.targetDid); requireThat(subject !== null && subject.status === SUBJECT_ACTIVE, "issuer inactive"); }
+    let issuerKey = digest(proposal.targetDid);
+    let authorizationVersion = safeUInt(Number(params.issuerAuthorizationVersion), "invalid authorization version");
+    let current = loadIssuerBinding(proposal.subjectType, issuerKey);
+    if (current === null) { requireThat(authorizationVersion === 1, "revocation version conflict"); }
+    else { requireThat(!current.active && authorizationVersion === current.authorizationVersion + 1, "revocation version conflict"); }
+    let stateId = digest(JSON.stringify([proposal.subjectType, issuerKey, authorizationVersion]));
+    requireThat(loadIssuerState(stateId) === null, "revocation state exists");
+    storeIssuerState({ exists: true, stateId: stateId, issuerKey: issuerKey, issuerDid: proposal.targetDid, subjectType: proposal.subjectType, authorizationVersion: authorizationVersion, publishMode: REVOCATION_MODE_ROOT_PROXY, issuerPublishAddress: "", lastSequence: 0, enabled: true, configVersion: 1 });
+    storeIssuerBinding(proposal.subjectType, issuerKey, { stateId: stateId, authorizationVersion: authorizationVersion, active: true });
+    finalizeRevocationProposal(state, proposal, nowMs);
+    return stateId;
+}
+
+function assertCurrentIssuerState(issuerState) {
+    requireThat(issuerState !== null && issuerState.exists, "revocation state not found");
+    let binding = loadIssuerBinding(issuerState.subjectType, issuerState.issuerKey);
+    requireThat(binding !== null && binding.active && binding.stateId === issuerState.stateId && binding.authorizationVersion === issuerState.authorizationVersion, "issuer state mismatch");
+}
+
+function executeRevocationStateUpdate(state, params, nowMs) {
+    assertRevocationEnabled(state);
+    let proposal = approvedRevocationProposal(params);
+    requireThat(proposal.actionType >= 71 && proposal.actionType <= 74, "invalid revocation action");
+    let issuerState = loadIssuerState(String(params.stateId));
+    assertCurrentIssuerState(issuerState);
+    requireThat(issuerState.subjectType === proposal.subjectType && issuerState.issuerDid === proposal.targetDid, "issuer state mismatch");
+    let authorizationVersion = safeUInt(Number(params.issuerAuthorizationVersion), "invalid authorization version");
+    let expectedConfigVersion = safeUInt(Number(params.expectedConfigVersion), "invalid config version");
+    requireThat(issuerState.authorizationVersion === authorizationVersion && issuerState.configVersion === expectedConfigVersion && issuerState.configVersion < MAX_SAFE_INTEGER, "revocation version conflict");
+    if (proposal.actionType === ACTION_ISSUER_ROOT_PROXY) { issuerState.publishMode = REVOCATION_MODE_ROOT_PROXY; issuerState.issuerPublishAddress = ""; issuerState.enabled = true; }
+    else if (proposal.actionType === ACTION_ISSUER_ROOT_OR_ISSUER) { issuerState.publishMode = REVOCATION_MODE_ROOT_OR_ISSUER; issuerState.issuerPublishAddress = proposal.targetAddress; issuerState.enabled = true; }
+    else if (proposal.actionType === ACTION_ISSUER_DIRECT) { issuerState.publishMode = REVOCATION_MODE_ISSUER_DIRECT; issuerState.issuerPublishAddress = proposal.targetAddress; issuerState.enabled = true; }
+    else { issuerState.enabled = false; let binding = loadIssuerBinding(issuerState.subjectType, issuerState.issuerKey); binding.active = false; storeIssuerBinding(issuerState.subjectType, issuerState.issuerKey, binding); }
+    issuerState.configVersion += 1;
+    storeIssuerState(issuerState);
+    finalizeRevocationProposal(state, proposal, nowMs);
+}
+
+function publishCredentialRevoked(state, params, nowMs) {
+    assertRevocationEnabled(state);
+    requireThat(typeof params.credentialIdDigest === "string" && /^[0-9a-fA-F]{64}$/.test(params.credentialIdDigest), "revocation digest invalid");
+    let issuerState = loadIssuerState(String(params.stateId));
+    assertCurrentIssuerState(issuerState);
+    requireThat(issuerState.enabled, "revocation state disabled");
+    if (issuerState.subjectType === SUBJECT_NONE) { requireThat(issuerState.issuerDid === state.rootAuthorityDid, "issuer inactive"); }
+    else { let subject = loadSubject(issuerState.subjectType, issuerState.issuerDid); requireThat(subject !== null && subject.status === SUBJECT_ACTIVE && (subject.effectiveFromMs === 0 || subject.effectiveFromMs <= nowMs) && (subject.expiresAtMs === 0 || nowMs < subject.expiresAtMs), "issuer inactive"); }
+    let rootAllowed = issuerState.publishMode === REVOCATION_MODE_ROOT_PROXY || issuerState.publishMode === REVOCATION_MODE_ROOT_OR_ISSUER;
+    let issuerAllowed = issuerState.publishMode === REVOCATION_MODE_ISSUER_DIRECT || issuerState.publishMode === REVOCATION_MODE_ROOT_OR_ISSUER;
+    requireThat(rootAllowed && Chain.msg.sender === state.revocationConfig.rootPublishAddress || issuerAllowed && Chain.msg.sender === issuerState.issuerPublishAddress, "revocation sender unauthorized");
+    requireThat(issuerState.lastSequence < MAX_SAFE_INTEGER, "revocation sequence overflow");
+    issuerState.lastSequence += 1;
+    storeIssuerState(issuerState);
+    Chain.tlog("CredentialRevoked", issuerState.stateId, params.credentialIdDigest.toLowerCase(), String(issuerState.lastSequence));
+    return issuerState.lastSequence;
 }
 
 function init(input) {
@@ -422,12 +550,27 @@ function init(input) {
     while (i < params.admins.length) { requireThat(Utils.addressCheck(params.admins[i]), "invalid member address"); requireThat(!seen[params.admins[i]], "duplicate member"); seen[params.admins[i]] = true; admins.push({ address: params.admins[i], status: MEMBER_ACTIVE }); i += 1; }
     let threshold = safeUInt(Number(params.adminThreshold), "invalid threshold");
     validateAdminThreshold(threshold, admins.length);
-    storeJson(STATE_KEY, { rootAuthorityDid: params.rootAuthorityDid, metaAdmins: metaAdmins, admins: admins, adminThreshold: threshold, nextProposalId: 1, nextEventSequence: 0, proposalIds: [], pendingProposalCount: 0, lastEventDigest: "", lastClockMs: 0 });
+    storeJson(STATE_KEY, { schemaVersion: 2, rootAuthorityDid: params.rootAuthorityDid, metaAdmins: metaAdmins, admins: admins, adminThreshold: threshold, nextProposalId: 1, nextEventSequence: 0, proposalIds: [], pendingProposalCount: 0, lastEventDigest: "", lastClockMs: 0, revocationConfig: { exists: false, enabled: false, rootPublishAddress: "", configVersion: 0 } });
     Chain.tlog("BulletinInitialized", params.rootAuthorityDid, JSON.stringify(params.metaAdmins), JSON.stringify(params.admins), String(threshold), Chain.msg.sender);
+}
+
+function migrateStateV2() {
+    let state = loadJson(STATE_KEY);
+    requireThat(state !== null, "bulletin not initialized");
+    requireThat(state.schemaVersion === undefined, "migration already complete");
+    let migrationAdmin = "";
+    let i = 0;
+    while (i < state.metaAdmins.length) { if (state.metaAdmins[i].status === MEMBER_ACTIVE) { migrationAdmin = state.metaAdmins[i].address; break; } i += 1; }
+    requireThat(migrationAdmin !== "" && Chain.msg.sender === migrationAdmin, "migration administrator required");
+    state.schemaVersion = 2;
+    state.revocationConfig = { exists: false, enabled: false, rootPublishAddress: "", configVersion: 0 };
+    storeJson(STATE_KEY, state);
+    Chain.tlog("StateMigratedV2", Chain.msg.sender, "2");
 }
 
 function main(input) {
     let request = JSON.parse(input);
+    if (request.method === "migrateStateV2") { migrateStateV2(); return "2"; }
     let state = loadState();
     let nowMs = normalizeTimestampMs(Chain.block.timestamp);
     touchClock(state, nowMs);
@@ -435,6 +578,10 @@ function main(input) {
     if (request.method === "createProposal") { result = createProposal(state, request.params, nowMs); }
     else if (request.method === "vote") { vote(state, request.params, nowMs); }
     else if (request.method === "refreshProposalStatus") { refresh(state, request.params, nowMs); }
+    else if (request.method === "executeRevocationGlobalUpdate") { executeRevocationGlobalUpdate(state, request.params, nowMs); }
+    else if (request.method === "executeRevocationStateCreate") { result = executeRevocationStateCreate(state, request.params, nowMs); }
+    else if (request.method === "executeRevocationStateUpdate") { executeRevocationStateUpdate(state, request.params, nowMs); }
+    else if (request.method === "publishCredentialRevoked") { result = publishCredentialRevoked(state, request.params, nowMs); }
     else { throw "invalid method"; }
     storeJson(STATE_KEY, state);
     return result === null ? "" : String(result);
@@ -442,6 +589,7 @@ function main(input) {
 
 function query(input) {
     let request = JSON.parse(input);
+    if (request.method === "getMigrationStatus") { let state = loadJson(STATE_KEY); return JSON.stringify({ initialized: state !== null, required: state !== null && state.schemaVersion !== 2, complete: state !== null && state.schemaVersion === 2 }); }
     if (request.method === "getBulletin") { return JSON.stringify(loadState()); }
     if (request.method === "getProposal") { return JSON.stringify(loadProposal(Number(request.params.proposalId))); }
     if (request.method === "getProposalStatus") { return String(loadProposal(Number(request.params.proposalId)).status); }
@@ -455,6 +603,10 @@ function query(input) {
     if (request.method === "getSubjectMetadataHash") { let subject = loadSubject(Number(request.params.subjectType), request.params.subjectDid); return JSON.stringify(subject === null ? "" : subject.metadataHash); }
     if (request.method === "getSubjectAuthorizedDomains") { let subject = loadSubject(Number(request.params.subjectType), request.params.subjectDid); return JSON.stringify(subject === null ? [] : subject.authorizedDomains); }
     if (request.method === "getExecutionEvent") { return JSON.stringify(loadJson(EVENT_PREFIX + String(Number(request.params.sequence)))); }
+    if (request.method === "getRevocationConfig") { return JSON.stringify(loadState().revocationConfig); }
+    if (request.method === "getIssuerRevocationState") { let issuerState = loadIssuerState(String(request.params.stateId)); return JSON.stringify(issuerState === null ? { exists: false } : issuerState); }
+    if (request.method === "getCurrentIssuerState") { let binding = loadIssuerBinding(Number(request.params.subjectType), digest(request.params.issuerDid)); return JSON.stringify(binding === null ? { exists: false, active: false, stateId: "", authorizationVersion: 0 } : { exists: true, active: binding.active, stateId: binding.stateId, authorizationVersion: binding.authorizationVersion }); }
+    if (request.method === "revocationParamsHash") { return JSON.stringify(revocationParamsHash(request.params.actionType, request.params.subjectType, request.params.targetDid, request.params.issuerAuthorizationVersion, request.params.expectedConfigVersion)); }
     if (request.method === "getMemberStatus") {
         let state = loadState();
         let committee = Number(request.params.committeeType);

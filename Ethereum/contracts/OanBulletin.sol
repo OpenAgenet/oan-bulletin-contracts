@@ -6,6 +6,7 @@
 pragma solidity >=0.8.20 <0.9.0;
 
 contract OanBulletin {
+    error RevocationRequirementFailed();
     uint8 public constant MEMBER_ACTIVE = 1;
     uint8 public constant MEMBER_DISABLED = 2;
     uint8 public constant MEMBER_REMOVED = 3;
@@ -46,6 +47,17 @@ contract OanBulletin {
     uint8 public constant ACTION_VC_ISSUER_RECOVER = 43;
     uint8 public constant ACTION_VC_ISSUER_REVOKE = 44;
     uint8 public constant ACTION_ROOT_DID_ROTATE = 51;
+    uint8 public constant ACTION_ROOT_REVOCATION_ADDRESS_SET = 61;
+    uint8 public constant ACTION_ROOT_REVOCATION_ADDRESS_DISABLE = 62;
+    uint8 public constant ACTION_ROOT_ISSUER_STATE_CREATE = 63;
+    uint8 public constant ACTION_ISSUER_ROOT_PROXY = 71;
+    uint8 public constant ACTION_ISSUER_ROOT_OR_ISSUER = 72;
+    uint8 public constant ACTION_ISSUER_DIRECT = 73;
+    uint8 public constant ACTION_ISSUER_REVOCATION_DISABLE = 74;
+
+    uint8 public constant REVOCATION_MODE_ROOT_PROXY = 1;
+    uint8 public constant REVOCATION_MODE_ROOT_OR_ISSUER = 2;
+    uint8 public constant REVOCATION_MODE_ISSUER_DIRECT = 3;
 
     uint8 public constant PROPOSAL_PENDING = 1;
     uint8 public constant PROPOSAL_PASSED = 2;
@@ -134,6 +146,32 @@ contract OanBulletin {
         bytes metadataHash;
     }
 
+    struct RevocationConfig {
+        bool exists;
+        bool enabled;
+        address rootPublishAddress;
+        uint64 configVersion;
+    }
+
+    struct IssuerRevocationState {
+        bool exists;
+        bytes32 stateId;
+        bytes32 issuerKey;
+        uint8 subjectType;
+        uint64 authorizationVersion;
+        uint8 publishMode;
+        address issuerPublishAddress;
+        uint64 lastSequence;
+        bool enabled;
+        uint64 configVersion;
+    }
+
+    struct CurrentIssuerBinding {
+        bytes32 stateId;
+        uint64 authorizationVersion;
+        bool active;
+    }
+
     event BulletinInitialized(
         string rootAuthorityDid,
         address[] metaAdmins,
@@ -149,6 +187,12 @@ contract OanBulletin {
         bytes32 previousEventDigest,
         bytes32 eventDigest,
         bytes payload
+    );
+
+    event CredentialRevoked(
+        bytes32 indexed issuerStateId,
+        bytes32 indexed credentialIdDigest,
+        uint64 indexed issuerSequence
     );
 
     string public rootAuthorityDid;
@@ -167,6 +211,10 @@ contract OanBulletin {
     uint256[] private _proposalIds;
     uint256 private _pendingProposalCount;
     mapping(bytes32 => SubjectState) private _subjects;
+    RevocationConfig private _revocationConfig;
+    mapping(bytes32 => IssuerRevocationState) private _issuerRevocationStates;
+    mapping(bytes32 => string) private _issuerStateDids;
+    mapping(bytes32 => CurrentIssuerBinding) private _currentIssuerBindings;
 
     constructor(
         string memory rootAuthorityDid_,
@@ -199,6 +247,19 @@ contract OanBulletin {
         if (input.actionType == ACTION_ROOT_DID_ROTATE) {
             require(input.targetAddress == address(0), "invalid root DID target");
             require(keccak256(bytes(input.targetDid)) != keccak256(bytes(rootAuthorityDid)), "root DID unchanged");
+        } else if (
+            input.actionType == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+            input.actionType == ACTION_ROOT_ISSUER_STATE_CREATE ||
+            input.actionType == ACTION_ISSUER_ROOT_PROXY ||
+            input.actionType == ACTION_ISSUER_REVOCATION_DISABLE
+        ) {
+            _requireRevocation(input.targetAddress == address(0));
+        } else if (
+            input.actionType == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+            input.actionType == ACTION_ISSUER_ROOT_OR_ISSUER ||
+            input.actionType == ACTION_ISSUER_DIRECT
+        ) {
+            _requireRevocation(input.targetAddress != address(0));
         }
         _validateProposalInputs(input, nowMs);
         require(_pendingProposalCount < MAX_PENDING_PROPOSALS, "too many pending proposals");
@@ -248,6 +309,7 @@ contract OanBulletin {
         uint256 nowMs = _nowMs();
         _touchClock(nowMs);
         require(proposal.status == PROPOSAL_PENDING, "proposal not pending");
+        _requireRevocation(!_isRevocationAction(proposal.actionType));
         if (proposal.approvals >= proposal.requiredApprovals) {
             proposal.finalizedAtMs = nowMs;
             _pendingProposalCount--;
@@ -262,6 +324,169 @@ contract OanBulletin {
             proposal.finalizedAtMs = nowMs;
             _pendingProposalCount--;
         }
+    }
+
+    function executeRevocationGlobalUpdate(
+        uint256 proposalId,
+        uint64 issuerAuthorizationVersion,
+        uint64 expectedConfigVersion
+    ) external {
+        Proposal storage proposal = _approvedRevocationProposal(proposalId);
+        _requireRevocation(
+            proposal.actionType == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+                proposal.actionType == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE
+        );
+        _requireRevocation(keccak256(bytes(proposal.targetDid)) == keccak256(bytes(rootAuthorityDid)));
+        _assertRevocationParamsHash(proposal, issuerAuthorizationVersion, expectedConfigVersion);
+        if (proposal.actionType == ACTION_ROOT_REVOCATION_ADDRESS_SET) {
+            if (_revocationConfig.exists) {
+                _requireRevocation(_revocationConfig.configVersion == expectedConfigVersion);
+                _revocationConfig.enabled = true;
+                _revocationConfig.rootPublishAddress = proposal.targetAddress;
+                _revocationConfig.configVersion++;
+            } else {
+                _requireRevocation(expectedConfigVersion == 0);
+                _revocationConfig = RevocationConfig(true, true, proposal.targetAddress, 1);
+            }
+        } else {
+            _requireRevocation(_revocationConfig.exists);
+            _requireRevocation(_revocationConfig.configVersion == expectedConfigVersion);
+            _revocationConfig.enabled = false;
+            _revocationConfig.rootPublishAddress = address(0);
+            _revocationConfig.configVersion++;
+        }
+        _finalizeRevocationProposal(proposal);
+    }
+
+    function executeRevocationStateCreate(
+        uint256 proposalId,
+        uint64 issuerAuthorizationVersion,
+        uint64 expectedConfigVersion
+    ) external returns (bytes32 stateId) {
+        _assertRevocationExtensionEnabled();
+        Proposal storage proposal = _approvedRevocationProposal(proposalId);
+        _requireRevocation(
+            proposal.actionType == ACTION_ROOT_ISSUER_STATE_CREATE ||
+                proposal.actionType == ACTION_ISSUER_ROOT_PROXY
+        );
+        _requireRevocation(expectedConfigVersion == 0);
+        _assertRevocationParamsHash(proposal, issuerAuthorizationVersion, expectedConfigVersion);
+
+        if (proposal.actionType == ACTION_ROOT_ISSUER_STATE_CREATE) {
+            _requireRevocation(proposal.subjectType == SUBJECT_NONE);
+            _requireRevocation(keccak256(bytes(proposal.targetDid)) == keccak256(bytes(rootAuthorityDid)));
+        } else {
+            _requireRevocation(proposal.subjectType == SUBJECT_REGISTRAR || proposal.subjectType == SUBJECT_VC_ISSUER);
+            SubjectState storage subject = _subjects[_subjectKey(proposal.subjectType, proposal.targetDid)];
+            _requireRevocation(subject.exists && subject.status == SUBJECT_ACTIVE);
+        }
+
+        bytes32 issuerKey = sha256(bytes(proposal.targetDid));
+        stateId = _issuerStateId(proposal.subjectType, issuerKey, issuerAuthorizationVersion);
+        _requireRevocation(!_issuerRevocationStates[stateId].exists);
+        bytes32 currentKey = _currentIssuerKey(proposal.subjectType, issuerKey);
+        CurrentIssuerBinding storage current = _currentIssuerBindings[currentKey];
+        if (current.stateId == bytes32(0)) {
+            _requireRevocation(issuerAuthorizationVersion == 1);
+        } else {
+            _requireRevocation(!current.active);
+            _requireRevocation(issuerAuthorizationVersion == current.authorizationVersion + 1);
+        }
+
+        _issuerRevocationStates[stateId] = IssuerRevocationState({
+            exists: true,
+            stateId: stateId,
+            issuerKey: issuerKey,
+            subjectType: proposal.subjectType,
+            authorizationVersion: issuerAuthorizationVersion,
+            publishMode: REVOCATION_MODE_ROOT_PROXY,
+            issuerPublishAddress: address(0),
+            lastSequence: 0,
+            enabled: true,
+            configVersion: 1
+        });
+        _issuerStateDids[stateId] = proposal.targetDid;
+        _currentIssuerBindings[currentKey] = CurrentIssuerBinding(stateId, issuerAuthorizationVersion, true);
+        _finalizeRevocationProposal(proposal);
+    }
+
+    function executeRevocationStateUpdate(
+        bytes32 stateId,
+        uint256 proposalId,
+        uint64 issuerAuthorizationVersion,
+        uint64 expectedConfigVersion
+    ) external {
+        _assertRevocationExtensionEnabled();
+        Proposal storage proposal = _approvedRevocationProposal(proposalId);
+        _requireRevocation(
+            proposal.actionType == ACTION_ISSUER_ROOT_PROXY ||
+                proposal.actionType == ACTION_ISSUER_ROOT_OR_ISSUER ||
+                proposal.actionType == ACTION_ISSUER_DIRECT ||
+                proposal.actionType == ACTION_ISSUER_REVOCATION_DISABLE
+        );
+        _assertRevocationParamsHash(proposal, issuerAuthorizationVersion, expectedConfigVersion);
+        IssuerRevocationState storage state = _issuerRevocationStates[stateId];
+        _assertCurrentIssuerState(state);
+        _requireRevocation(state.subjectType == proposal.subjectType);
+        _requireRevocation(state.issuerKey == sha256(bytes(proposal.targetDid)));
+        _requireRevocation(state.authorizationVersion == issuerAuthorizationVersion);
+        _requireRevocation(state.configVersion == expectedConfigVersion);
+
+        if (proposal.actionType == ACTION_ISSUER_ROOT_PROXY) {
+            state.publishMode = REVOCATION_MODE_ROOT_PROXY;
+            state.issuerPublishAddress = address(0);
+            state.enabled = true;
+        } else if (proposal.actionType == ACTION_ISSUER_ROOT_OR_ISSUER) {
+            state.publishMode = REVOCATION_MODE_ROOT_OR_ISSUER;
+            state.issuerPublishAddress = proposal.targetAddress;
+            state.enabled = true;
+        } else if (proposal.actionType == ACTION_ISSUER_DIRECT) {
+            state.publishMode = REVOCATION_MODE_ISSUER_DIRECT;
+            state.issuerPublishAddress = proposal.targetAddress;
+            state.enabled = true;
+        } else {
+            state.enabled = false;
+            _currentIssuerBindings[_currentIssuerKey(state.subjectType, state.issuerKey)].active = false;
+        }
+        state.configVersion++;
+        _finalizeRevocationProposal(proposal);
+    }
+
+    function publishCredentialRevoked(bytes32 stateId, bytes32 credentialIdDigest) external {
+        _assertRevocationExtensionEnabled();
+        IssuerRevocationState storage state = _issuerRevocationStates[stateId];
+        _assertCurrentIssuerState(state);
+        _requireRevocation(state.enabled);
+        _requireRevocation(_issuerGovernanceActive(state, _nowMs()));
+        bool rootAllowed = state.publishMode == REVOCATION_MODE_ROOT_PROXY || state.publishMode == REVOCATION_MODE_ROOT_OR_ISSUER;
+        bool issuerAllowed = state.publishMode == REVOCATION_MODE_ISSUER_DIRECT || state.publishMode == REVOCATION_MODE_ROOT_OR_ISSUER;
+        _requireRevocation(
+            (rootAllowed && msg.sender == _revocationConfig.rootPublishAddress) ||
+                (issuerAllowed && msg.sender == state.issuerPublishAddress)
+        );
+        _requireRevocation(state.lastSequence < type(uint64).max);
+        state.lastSequence++;
+        emit CredentialRevoked(stateId, credentialIdDigest, state.lastSequence);
+    }
+
+    function revocationConfig() external view returns (bool exists, bool enabled, address rootPublishAddress, uint64 configVersion) {
+        RevocationConfig storage config = _revocationConfig;
+        return (config.exists, config.enabled, config.rootPublishAddress, config.configVersion);
+    }
+
+    function issuerRevocationState(bytes32 stateId) external view returns (IssuerRevocationState memory) {
+        return _issuerRevocationStates[stateId];
+    }
+
+    function currentIssuerState(uint8 subjectType, string calldata issuerDid) external view returns (
+        bool exists,
+        bool active,
+        bytes32 stateId,
+        uint64 authorizationVersion
+    ) {
+        bytes32 key = _currentIssuerKey(subjectType, sha256(bytes(issuerDid)));
+        CurrentIssuerBinding storage current = _currentIssuerBindings[key];
+        return (current.stateId != bytes32(0), current.active, current.stateId, current.authorizationVersion);
     }
 
     function proposalSummary(uint256 proposalId) external view returns (
@@ -417,7 +642,12 @@ contract OanBulletin {
         require(input.policyHash.length <= MAX_HASH_BYTES && input.metadataHash.length <= MAX_HASH_BYTES && input.paramsHash.length <= MAX_HASH_BYTES, "hash too large");
         bytes memory did = bytes(input.targetDid);
         if (input.subjectType == SUBJECT_NONE) {
-            if (input.actionType == ACTION_ROOT_DID_ROTATE) require(did.length > 0 && did.length <= MAX_ROOT_AUTHORITY_DID_BYTES, "invalid root DID");
+            if (
+                input.actionType == ACTION_ROOT_DID_ROTATE ||
+                input.actionType == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+                input.actionType == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+                input.actionType == ACTION_ROOT_ISSUER_STATE_CREATE
+            ) require(did.length > 0 && did.length <= MAX_ROOT_AUTHORITY_DID_BYTES, "invalid root DID");
             else require(did.length == 0, "unexpected DID");
             require(input.authorizedDomains.length == 0, "unexpected domains");
             return;
@@ -444,16 +674,32 @@ contract OanBulletin {
     }
 
     function _validateActionSubject(uint8 actionType, uint8 subjectType) private pure {
-        if (_isMemberAction(actionType) || actionType == ACTION_ADMIN_THRESHOLD_UPDATE || actionType == ACTION_ROOT_DID_ROTATE) require(subjectType == SUBJECT_NONE, "invalid subject type");
+        if (
+            _isMemberAction(actionType) ||
+            actionType == ACTION_ADMIN_THRESHOLD_UPDATE ||
+            actionType == ACTION_ROOT_DID_ROTATE ||
+            actionType == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+            actionType == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+            actionType == ACTION_ROOT_ISSUER_STATE_CREATE
+        ) require(subjectType == SUBJECT_NONE, "invalid subject type");
         else if (actionType >= 21 && actionType <= 25) require(subjectType == SUBJECT_REGISTRAR, "invalid subject type");
         else if (actionType >= 31 && actionType <= 35) require(subjectType == SUBJECT_DISCOVERY, "invalid subject type");
         else if (actionType >= 41 && actionType <= 44) require(subjectType == SUBJECT_VC_ISSUER, "invalid subject type");
+        else if (actionType >= 71 && actionType <= 74) require(subjectType == SUBJECT_REGISTRAR || subjectType == SUBJECT_VC_ISSUER, "invalid subject type");
         else revert("invalid action");
     }
 
     function _expectedCommitteeForAction(uint8 actionType) private pure returns (uint8) {
-        if (_isMemberAction(actionType) || actionType == ACTION_ADMIN_THRESHOLD_UPDATE || actionType == ACTION_ROOT_DID_ROTATE) return COMMITTEE_META_ADMIN;
+        if (
+            _isMemberAction(actionType) ||
+            actionType == ACTION_ADMIN_THRESHOLD_UPDATE ||
+            actionType == ACTION_ROOT_DID_ROTATE ||
+            actionType == ACTION_ROOT_REVOCATION_ADDRESS_SET ||
+            actionType == ACTION_ROOT_REVOCATION_ADDRESS_DISABLE ||
+            actionType == ACTION_ROOT_ISSUER_STATE_CREATE
+        ) return COMMITTEE_META_ADMIN;
         if ((actionType >= 21 && actionType <= 25) || (actionType >= 31 && actionType <= 35) || (actionType >= 41 && actionType <= 44)) return COMMITTEE_ADMIN;
+        if (actionType >= 71 && actionType <= 74) return COMMITTEE_ADMIN;
         revert("invalid action");
     }
 
@@ -490,6 +736,7 @@ contract OanBulletin {
         else if (p.actionType == ACTION_ADMIN_THRESHOLD_UPDATE) adminThreshold = p.thresholdValue;
         else if (p.actionType == ACTION_ROOT_DID_ROTATE) {
             string memory previousRootDid = rootAuthorityDid;
+            _deactivateCurrentBindingIfPresent(SUBJECT_NONE, sha256(bytes(previousRootDid)));
             rootAuthorityDid = p.targetDid;
             _emitRootRotation(p, nowMs, previousRootDid);
             return;
@@ -528,6 +775,10 @@ contract OanBulletin {
             subject.metadataHash = p.metadataHash;
             subject.version++;
             subject.updatedAtMs = nowMs;
+            if (
+                _isRevokeAction(p.actionType) &&
+                (p.subjectType == SUBJECT_REGISTRAR || p.subjectType == SUBJECT_VC_ISSUER)
+            ) _deactivateCurrentBindingIfPresent(p.subjectType, sha256(bytes(p.targetDid)));
         }
     }
 
@@ -677,6 +928,91 @@ contract OanBulletin {
     function _isSuspendAction(uint8 actionType) private pure returns (bool) { return actionType == ACTION_REGISTRAR_SUSPEND || actionType == ACTION_DISCOVERY_SUSPEND || actionType == ACTION_VC_ISSUER_SUSPEND; }
     function _isRecoverAction(uint8 actionType) private pure returns (bool) { return actionType == ACTION_REGISTRAR_RECOVER || actionType == ACTION_DISCOVERY_RECOVER || actionType == ACTION_VC_ISSUER_RECOVER; }
     function _isRevokeAction(uint8 actionType) private pure returns (bool) { return actionType == ACTION_REGISTRAR_REVOKE || actionType == ACTION_DISCOVERY_REVOKE || actionType == ACTION_VC_ISSUER_REVOKE; }
+    function _isRevocationAction(uint8 actionType) private pure returns (bool) { return actionType >= 61 && actionType <= 63 || actionType >= 71 && actionType <= 74; }
+
+    function _approvedRevocationProposal(uint256 proposalId) private returns (Proposal storage proposal) {
+        proposal = _proposal(proposalId);
+        _touchClock(_nowMs());
+        _requireRevocation(proposal.status == PROPOSAL_PENDING);
+        _requireRevocation(_isRevocationAction(proposal.actionType));
+        _requireRevocation(proposal.approvals >= proposal.requiredApprovals);
+    }
+
+    function _finalizeRevocationProposal(Proposal storage proposal) private {
+        uint256 nowMs = _nowMs();
+        _touchClock(nowMs);
+        proposal.status = PROPOSAL_PASSED;
+        proposal.finalizedAtMs = nowMs;
+        _pendingProposalCount--;
+        if (proposal.subjectType == SUBJECT_NONE) _emitNoSubject(proposal, nowMs);
+        else _emitSubject(proposal, nowMs, _subjects[_subjectKey(proposal.subjectType, proposal.targetDid)]);
+    }
+
+    function _assertRevocationParamsHash(
+        Proposal storage proposal,
+        uint64 issuerAuthorizationVersion,
+        uint64 expectedConfigVersion
+    ) private view {
+        _requireRevocation(proposal.paramsHash.length == 32);
+        bytes32 expected = keccak256(
+            abi.encode(
+                proposal.actionType,
+                proposal.subjectType,
+                proposal.targetDid,
+                issuerAuthorizationVersion,
+                expectedConfigVersion
+            )
+        );
+        bytes32 actual;
+        bytes memory encoded = proposal.paramsHash;
+        assembly {
+            actual := mload(add(encoded, 32))
+        }
+        _requireRevocation(actual == expected);
+    }
+
+    function _assertRevocationExtensionEnabled() private view {
+        _requireRevocation(_revocationConfig.exists && _revocationConfig.enabled);
+    }
+
+    function _assertCurrentIssuerState(IssuerRevocationState storage state) private view {
+        _requireRevocation(state.exists);
+        CurrentIssuerBinding storage current = _currentIssuerBindings[_currentIssuerKey(state.subjectType, state.issuerKey)];
+        _requireRevocation(
+            current.active &&
+                current.stateId == state.stateId &&
+                current.authorizationVersion == state.authorizationVersion
+        );
+    }
+
+    function _issuerGovernanceActive(IssuerRevocationState storage state, uint256 nowMs) private view returns (bool) {
+        if (state.subjectType == SUBJECT_NONE) return state.issuerKey == sha256(bytes(rootAuthorityDid));
+        SubjectState storage subject = _subjects[_subjectKey(state.subjectType, _issuerDidForState(state))];
+        return subject.exists && _isAuthorizedAt(subject, nowMs);
+    }
+
+    function _issuerDidForState(IssuerRevocationState storage state) private view returns (string memory) {
+        CurrentIssuerBinding storage current = _currentIssuerBindings[_currentIssuerKey(state.subjectType, state.issuerKey)];
+        _requireRevocation(current.stateId == state.stateId);
+        return _issuerStateDids[state.stateId];
+    }
+
+    function _deactivateCurrentBindingIfPresent(uint8 subjectType, bytes32 issuerKey) private {
+        CurrentIssuerBinding storage current = _currentIssuerBindings[_currentIssuerKey(subjectType, issuerKey)];
+        if (current.stateId != bytes32(0)) current.active = false;
+    }
+
+    function _issuerStateId(uint8 subjectType, bytes32 issuerKey, uint64 authorizationVersion) private pure returns (bytes32) {
+        return keccak256(abi.encode(subjectType, issuerKey, authorizationVersion));
+    }
+
+    function _currentIssuerKey(uint8 subjectType, bytes32 issuerKey) private pure returns (bytes32) {
+        return keccak256(abi.encode(subjectType, issuerKey));
+    }
+
+    function _requireRevocation(bool condition) private pure {
+        if (!condition) revert RevocationRequirementFailed();
+    }
 
     function _compareBytes(bytes memory left, bytes memory right) private pure returns (int8) {
         uint256 length = left.length < right.length ? left.length : right.length;

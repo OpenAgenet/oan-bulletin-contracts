@@ -36,7 +36,13 @@ function harness() {
   };
   const query = (method, params = {}) => JSON.parse(context.query(JSON.stringify({ method, params })));
   context.init(JSON.stringify({ rootAuthorityDid: 'did:oan:root', metaAdmins: ['meta1', 'meta2', 'meta3', 'meta4'], admins: ['admin1', 'admin2', 'admin3', 'admin4'], adminThreshold: 3 }));
-  return { invoke, query, logs };
+  const downgradeToV1 = () => {
+    const state = JSON.parse(storage.get('oan:bulletin:state'));
+    delete state.schemaVersion;
+    delete state.revocationConfig;
+    storage.set('oan:bulletin:state', JSON.stringify(state));
+  };
+  return { invoke, query, logs, downgradeToV1 };
 }
 
 const registrarProposal = (overrides = {}) => ({
@@ -118,4 +124,96 @@ test('proposal expiration uses the Sui millisecond voting window', () => {
   const id = Number(invoke('admin1', 'createProposal', registrarProposal(), createdAt));
   invoke('admin2', 'refreshProposalStatus', { proposalId: id }, createdAt + 864_000_001);
   assert.equal(query('getProposalStatus', { proposalId: id }), 3);
+  assert.deepEqual(query('getIssuerRevocationState', { stateId: 'missing' }), { exists: false });
+  assert.deepEqual(query('getCurrentIssuerState', { subjectType: 1, issuerDid: 'did:oan:missing' }), { exists: false, active: false, stateId: '', authorizationVersion: 0 });
+});
+
+test('revocation extension creates a root generation and publishes minimal events', () => {
+  const { invoke, query, logs } = harness();
+  const paramsHash = (action, subject, did, auth, config) => query('revocationParamsHash', { actionType: action, subjectType: subject, targetDid: did, issuerAuthorizationVersion: auth, expectedConfigVersion: config });
+  const configure = Number(invoke('meta1', 'createProposal', registrarProposal({
+    committeeType: 1, actionType: 61, targetAddress: 'root-writer', targetDid: 'did:oan:root', subjectType: 0,
+    authorizedDomains: [], paramsHash: paramsHash(61, 0, 'did:oan:root', 0, 0),
+  })));
+  for (const meta of ['meta1', 'meta2', 'meta3']) invoke(meta, 'vote', { proposalId: configure, approve: true });
+  invoke('meta4', 'executeRevocationGlobalUpdate', { proposalId: configure, issuerAuthorizationVersion: 0, expectedConfigVersion: 0 });
+  const create = Number(invoke('meta1', 'createProposal', registrarProposal({
+    committeeType: 1, actionType: 63, targetAddress: '', targetDid: 'did:oan:root', subjectType: 0,
+    authorizedDomains: [], paramsHash: paramsHash(63, 0, 'did:oan:root', 1, 0),
+  })));
+  for (const meta of ['meta1', 'meta2', 'meta3']) invoke(meta, 'vote', { proposalId: create, approve: true });
+  const stateId = invoke('meta4', 'executeRevocationStateCreate', { proposalId: create, issuerAuthorizationVersion: 1, expectedConfigVersion: 0 });
+  assert.throws(() => invoke('intruder', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'ab'.repeat(32) }), /unauthorized/);
+  assert.throws(() => invoke('root-writer', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'ab'.repeat(31) }), /digest/);
+  assert.throws(() => invoke('root-writer', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'ab'.repeat(33) }), /digest/);
+  assert.equal(invoke('root-writer', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'ab'.repeat(32) }), '1');
+  assert.equal(query('getIssuerRevocationState', { stateId }).lastSequence, 1);
+  const revocationLog = logs.find((entry) => entry[0] === 'CredentialRevoked');
+  assert.deepEqual(revocationLog.slice(1), [stateId, 'ab'.repeat(32), '1']);
+  for (const expectedConfigVersion of [1, 2]) {
+    const disable = Number(invoke('meta1', 'createProposal', registrarProposal({ committeeType: 1, actionType: 62, targetAddress: '', targetDid: 'did:oan:root', subjectType: 0, authorizedDomains: [], paramsHash: paramsHash(62, 0, 'did:oan:root', 0, expectedConfigVersion) })));
+    for (const meta of ['meta1', 'meta2', 'meta3']) invoke(meta, 'vote', { proposalId: disable, approve: true });
+    invoke('meta4', 'executeRevocationGlobalUpdate', { proposalId: disable, issuerAuthorizationVersion: 0, expectedConfigVersion });
+  }
+  assert.equal(query('getRevocationConfig').configVersion, 3);
+  assert.equal(query('getRevocationConfig').enabled, false);
+});
+
+test('issuer-direct mode rejects Root and governance revocation disables the binding', () => {
+  const { invoke, query } = harness();
+  const hash = (action, subject, did, auth, config) => query('revocationParamsHash', { actionType: action, subjectType: subject, targetDid: did, issuerAuthorizationVersion: auth, expectedConfigVersion: config });
+  const approve = (id, voters) => voters.forEach((actor) => invoke(actor, 'vote', { proposalId: id, approve: true }));
+  const configure = Number(invoke('meta1', 'createProposal', registrarProposal({ committeeType: 1, actionType: 61, targetAddress: 'root-writer', targetDid: 'did:oan:root', subjectType: 0, authorizedDomains: [], paramsHash: hash(61, 0, 'did:oan:root', 0, 0) })));
+  approve(configure, ['meta1', 'meta2', 'meta3']);
+  invoke('meta4', 'executeRevocationGlobalUpdate', { proposalId: configure, issuerAuthorizationVersion: 0, expectedConfigVersion: 0 });
+  const authorize = Number(invoke('admin1', 'createProposal', registrarProposal()));
+  approve(authorize, ['admin1', 'admin2', 'admin3']);
+  invoke('admin4', 'refreshProposalStatus', { proposalId: authorize });
+  const create = Number(invoke('admin1', 'createProposal', registrarProposal({ actionType: 71, targetAddress: '', authorizedDomains: [], paramsHash: hash(71, 1, 'did:oan:registrar:one', 1, 0) })));
+  approve(create, ['admin1', 'admin2', 'admin3']);
+  const stateId = invoke('admin4', 'executeRevocationStateCreate', { proposalId: create, issuerAuthorizationVersion: 1, expectedConfigVersion: 0 });
+  const direct = Number(invoke('admin1', 'createProposal', registrarProposal({ actionType: 73, targetAddress: 'issuer-writer', authorizedDomains: [], paramsHash: hash(73, 1, 'did:oan:registrar:one', 1, 1) })));
+  approve(direct, ['admin1', 'admin2', 'admin3']);
+  invoke('admin4', 'executeRevocationStateUpdate', { stateId, proposalId: direct, issuerAuthorizationVersion: 1, expectedConfigVersion: 1 });
+  assert.throws(() => invoke('root-writer', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'ab'.repeat(32) }), /unauthorized/);
+  assert.equal(invoke('issuer-writer', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'ab'.repeat(32) }), '1');
+  const suspend = Number(invoke('admin1', 'createProposal', registrarProposal({ actionType: 22, authorizedDomains: [] })));
+  approve(suspend, ['admin1', 'admin2', 'admin3']);
+  invoke('admin4', 'refreshProposalStatus', { proposalId: suspend });
+  assert.throws(() => invoke('issuer-writer', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'bc'.repeat(32) }), /inactive/);
+  const recover = Number(invoke('admin1', 'createProposal', registrarProposal({ actionType: 23, authorizedDomains: [] })));
+  approve(recover, ['admin1', 'admin2', 'admin3']);
+  invoke('admin4', 'refreshProposalStatus', { proposalId: recover });
+  assert.equal(invoke('issuer-writer', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'bc'.repeat(32) }), '2');
+  const revoke = Number(invoke('admin1', 'createProposal', registrarProposal({ actionType: 24, authorizedDomains: [] })));
+  approve(revoke, ['admin1', 'admin2', 'admin3']);
+  invoke('admin4', 'refreshProposalStatus', { proposalId: revoke });
+  assert.throws(() => invoke('issuer-writer', 'publishCredentialRevoked', { stateId, credentialIdDigest: 'cd'.repeat(32) }), /state|inactive/);
+});
+
+test('revocation routing and commitment failures leave proposals and state unchanged', () => {
+  const { invoke, query } = harness();
+  assert.throws(() => invoke('admin1', 'createProposal', registrarProposal({ actionType: 71, subjectType: 2, targetDid: 'did:oan:discovery:one', targetAddress: '', authorizedDomains: [] })), /subject/);
+  const hash = (action, subject, did, auth, config) => query('revocationParamsHash', { actionType: action, subjectType: subject, targetDid: did, issuerAuthorizationVersion: auth, expectedConfigVersion: config });
+  const configure = Number(invoke('meta1', 'createProposal', registrarProposal({ committeeType: 1, actionType: 61, targetAddress: 'root-writer', targetDid: 'did:oan:root', subjectType: 0, authorizedDomains: [], paramsHash: hash(61, 0, 'did:oan:root', 0, 0) })));
+  for (const meta of ['meta1', 'meta2', 'meta3']) invoke(meta, 'vote', { proposalId: configure, approve: true });
+  invoke('meta4', 'executeRevocationGlobalUpdate', { proposalId: configure, issuerAuthorizationVersion: 0, expectedConfigVersion: 0 });
+  const badCreate = Number(invoke('meta1', 'createProposal', registrarProposal({ committeeType: 1, actionType: 63, targetAddress: '', targetDid: 'did:oan:root', subjectType: 0, authorizedDomains: [], paramsHash: 'wrong' })));
+  for (const meta of ['meta1', 'meta2', 'meta3']) invoke(meta, 'vote', { proposalId: badCreate, approve: true });
+  assert.throws(() => invoke('meta4', 'executeRevocationStateCreate', { proposalId: badCreate, issuerAuthorizationVersion: 1, expectedConfigVersion: 0 }), /hash/);
+  assert.equal(query('getProposalStatus', { proposalId: badCreate }), 1);
+  assert.deepEqual(query('getCurrentIssuerState', { subjectType: 0, issuerDid: 'did:oan:root' }), { exists: false, active: false, stateId: '', authorizationVersion: 0 });
+});
+
+test('legacy JSVM state requires a one-time migration by the designated meta-admin', () => {
+  const { invoke, query, downgradeToV1, logs } = harness();
+  downgradeToV1();
+  assert.deepEqual(query('getMigrationStatus'), { initialized: true, required: true, complete: false });
+  assert.throws(() => invoke('admin1', 'createProposal', registrarProposal()), /MIGRATION_REQUIRED/);
+  assert.throws(() => invoke('meta2', 'migrateStateV2', {}), /administrator/);
+  assert.equal(invoke('meta1', 'migrateStateV2', {}), '2');
+  assert.deepEqual(query('getMigrationStatus'), { initialized: true, required: false, complete: true });
+  assert.throws(() => invoke('meta1', 'migrateStateV2', {}), /already complete/);
+  assert.equal(logs.at(-1)[0], 'StateMigratedV2');
+  assert.equal(Number(invoke('admin1', 'createProposal', registrarProposal())), 1);
 });

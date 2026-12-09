@@ -11,6 +11,16 @@ Solidity ABI encoding and therefore are not byte-identical to Sui BCS digests.
 The three primary event selectors are indexed; the remaining Sui-equivalent
 execution snapshot is ABI-encoded in the event `payload` field.
 
+Credential revocation uses governed actions 61--74, per-issuer authorization
+generations, configuration-version checks, and one monotonic sequence per
+issuer generation. Root proxy, Root-or-issuer, and issuer-direct publication
+modes are supported. `CredentialRevoked` contains only `issuerStateId`,
+`credentialIdDigest`, and `issuerSequence`; full credentials remain off chain.
+
+The contract is compiled through Solidity IR with size-oriented optimization.
+The test suite enforces the EVM 24,576-byte deployed-code limit instead of
+relaxing it in the local chain.
+
 Run the basic tests with:
 
 ```powershell

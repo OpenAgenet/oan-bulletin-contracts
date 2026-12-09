@@ -51,9 +51,10 @@ default; governance can delegate publication to an issuer-owned Sui address or
 allow both addresses. The authority can later be returned to Root through the
 same governed configuration path.
 
-Each credential revocation emits only the issuer binding, credential identifier
-digest, monotonic issuer sequence, configuration version, and chain event
-position needed by observers. No complete VC, subject profile, reason text, or
+Each credential revocation event contains only the issuer-state identifier,
+credential-identifier digest, and monotonic issuer sequence. Chain-native event
+position remains available from the transaction receipt rather than being
+duplicated in the payload. No complete VC, subject profile, reason text, or
 business record is placed on chain. Re-enabling a revoked credential is not a
 state transition: the issuer creates a new credential with a new identifier.
 
@@ -89,9 +90,9 @@ the other implementations.
 - `chaincode-js/`: Hyperledger Fabric JavaScript chaincode implementation.
 
 The Sui package is the currently used OAN contract. The other projects are
-cross-platform implementations of the same governance model and currently
-serve as compatibility references. They include basic local tests but no
-deployment automation or integration with other OAN modules.
+cross-platform implementations of the same governance and revocation model and
+currently serve as compatibility references. They include local semantic tests
+but no deployment automation or integration with other OAN modules.
 
 See [`SEMANTIC-PARITY.md`](SEMANTIC-PARITY.md) for the shared behavior and the
 intentional platform-specific adaptations.

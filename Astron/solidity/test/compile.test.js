@@ -21,7 +21,12 @@ function compilerInput() {
       'Astron/solidity/contracts/AstronOanBulletin.sol': { content: fs.readFileSync(adapterPath, 'utf8') },
       'Ethereum/contracts/OanBulletin.sol': { content: fs.readFileSync(basePath, 'utf8') },
     },
-    settings: { optimizer: { enabled: true, runs: 200 }, outputSelection: { '*': { '*': ['abi', 'evm.bytecode'] } } },
+    settings: {
+      optimizer: { enabled: true, runs: 1 },
+      viaIR: true,
+      metadata: { bytecodeHash: 'none' },
+      outputSelection: { '*': { '*': ['abi', 'evm.bytecode', 'evm.deployedBytecode'] } },
+    },
   };
 }
 
@@ -29,7 +34,12 @@ function assertCompiles(compiler, label) {
   const output = JSON.parse(compiler.compile(JSON.stringify(compilerInput())));
   const errors = (output.errors || []).filter((entry) => entry.severity === 'error');
   assert.deepEqual(errors, [], `${label}\n${errors.map((entry) => entry.formattedMessage).join('\n')}`);
-  assert.ok(output.contracts['Astron/solidity/contracts/AstronOanBulletin.sol'].AstronOanBulletin.evm.bytecode.object.length > 0);
+  const artifact = output.contracts['Astron/solidity/contracts/AstronOanBulletin.sol'].AstronOanBulletin;
+  assert.ok(artifact.evm.bytecode.object.length > 0);
+  const functions = new Set(artifact.abi.filter((item) => item.type === 'function').map((item) => item.name));
+  const events = new Set(artifact.abi.filter((item) => item.type === 'event').map((item) => item.name));
+  for (const name of ['executeRevocationGlobalUpdate', 'executeRevocationStateCreate', 'executeRevocationStateUpdate', 'publishCredentialRevoked', 'revocationConfig', 'issuerRevocationState', 'currentIssuerState']) assert.ok(functions.has(name), `${label}: missing ${name}`);
+  assert.ok(events.has('CredentialRevoked'), `${label}: missing CredentialRevoked`);
 }
 
 test('Astron adapter and shared governance contract compile with upstream Solidity 0.8.21', () => {

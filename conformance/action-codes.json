@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "committees": { "metaAdmin": 1, "admin": 2 },
+  "subjectTypes": { "none": 0, "registrar": 1, "discovery": 2, "vcIssuer": 3 },
+  "revocationActions": {
+    "rootAddressSet": 61,
+    "rootAddressDisable": 62,
+    "rootStateCreate": 63,
+    "issuerRootProxy": 71,
+    "issuerRootOrIssuer": 72,
+    "issuerDirect": 73,
+    "issuerDisable": 74
+  },
+  "publishModes": { "rootProxy": 1, "rootOrIssuer": 2, "issuerDirect": 3 }
+}

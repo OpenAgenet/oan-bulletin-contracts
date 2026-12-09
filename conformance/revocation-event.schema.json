@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openagenet.xyz/schemas/credential-revoked-event.json",
+  "title": "OAN CredentialRevoked logical event",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["issuerStateId", "credentialIdDigest", "issuerSequence"],
+  "properties": {
+    "issuerStateId": { "type": "string", "minLength": 1 },
+    "credentialIdDigest": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+    "issuerSequence": { "type": "integer", "minimum": 1 }
+  }
+}

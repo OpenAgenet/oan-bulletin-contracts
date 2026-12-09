@@ -11,6 +11,11 @@ Solidity 0.8.21 and the official `@bifproject/solc-bif` 0.8.21 toolchain.
 On-network platform conformance testing is still required before production
 use.
 
+The inherited implementation includes governed credential-revocation
+publication, issuer generations, three writer modes, and the minimal
+`CredentialRevoked` event. Compilation uses the IR pipeline and size-oriented
+optimizer settings required by the shared Solidity implementation.
+
 ```powershell
 npm install
 npm test
